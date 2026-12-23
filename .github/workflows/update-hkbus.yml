@@ -48,9 +48,8 @@ jobs:
           fi
           echo "date_key=$(TZ=Asia/Hong_Kong date +%Y%m%d)" >> "$GITHUB_OUTPUT"
 
-      - name: Restore cached Hong Kong dataset (fast UI deploy)
+      - name: Restore cached Hong Kong dataset
         id: data-cache
-        if: steps.check.outputs.rebuild == 'false'
         uses: actions/cache/restore@v4
         with:
           path: _site/data
@@ -58,19 +57,41 @@ jobs:
           restore-keys: |
             hkbus-data-
 
+      - name: Check whether restored dataset is usable
+        id: data-state
+        shell: bash
+        run: |
+          if [ -f _site/data/routes_summary.json ] && [ -f _site/data/stops_compact.json ]; then
+            echo "has_cache=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_cache=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
 
       - name: Build Hong Kong static bus dataset (data.gov.hk + CSDI)
-        if: steps.check.outputs.rebuild == 'true' || steps.data-cache.outputs.cache-hit != 'true'
+        id: build-data
+        if: steps.check.outputs.rebuild == 'true' || steps.data-state.outputs.has_cache != 'true'
+        shell: bash
         run: |
-          mkdir -p _site/data
-          python3 scripts/build_hkbus.py --out-dir _site/data
+          mkdir -p _site/data_new
+          if python3 scripts/build_hkbus.py --out-dir _site/data_new; then
+            rm -rf _site/data
+            mv _site/data_new _site/data
+            echo "built=true" >> "$GITHUB_OUTPUT"
+          elif [ "${{ steps.data-state.outputs.has_cache }}" = "true" ]; then
+            echo "::warning::Live data rebuild failed; keeping previously cached Hong Kong dataset so deployment can proceed."
+            rm -rf _site/data_new
+            echo "built=false" >> "$GITHUB_OUTPUT"
+          else
+            exit 1
+          fi
 
       - name: Save dataset cache for fast UI deploys
-        if: steps.check.outputs.rebuild == 'true' || steps.data-cache.outputs.cache-hit != 'true'
+        if: steps.build-data.outputs.built == 'true'
         uses: actions/cache/save@v4
         with:
           path: _site/data

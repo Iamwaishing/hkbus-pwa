@@ -24,6 +24,7 @@ import argparse
 import concurrent.futures
 import csv
 import datetime
+import gzip
 import http.client
 import io
 import json
@@ -31,18 +32,28 @@ import math
 import os
 import re
 import ssl
+import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
 from collections import defaultdict
 
+BROWSER_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/131.0.0.0 Safari/537.36"
+)
+
 HEADERS = {
-    "User-Agent": "HKBus-Live-Builder/1.0 (+https://github.com/hkbus-pwa)",
-    "Accept": "application/json, application/xml, */*",
+    "User-Agent": BROWSER_UA,
+    "Accept": "application/json, application/xml, text/plain, */*",
+    "Accept-Language": "zh-HK,zh;q=0.9,en;q=0.8",
+    "Accept-Encoding": "gzip, identity",
 }
 
 KMB_ROUTE_URL = "https://data.etabus.gov.hk/v1/transport/kmb/route/"
@@ -77,17 +88,44 @@ def log(msg):
     print(f"[{ts}] {msg}", flush=True)
 
 
-def http_get_bytes(url, timeout=45, retries=3):
+def _curl_get_bytes(url, timeout=45):
+    cmd = [
+        "curl", "-fsSL", "--http2", "--compressed",
+        "--max-time", str(int(timeout)),
+        "-H", f"User-Agent: {BROWSER_UA}",
+        "-H", "Accept: application/json, application/xml, text/plain, */*",
+        "-H", "Accept-Language: zh-HK,zh;q=0.9,en;q=0.8",
+        url,
+    ]
+    res = subprocess.run(cmd, capture_output=True, check=True)
+    return res.stdout
+
+
+def http_get_bytes(url, timeout=45, retries=4):
     last_err = None
     for attempt in range(retries):
         try:
             req = urllib.request.Request(url, headers=HEADERS)
             with urllib.request.urlopen(req, timeout=timeout, context=_ssl_ctx) as resp:
-                return resp.read()
+                data = resp.read()
+                if resp.headers.get("Content-Encoding", "").lower() == "gzip" or data[:2] == b"\x1f\x8b":
+                    data = gzip.decompress(data)
+                return data
+        except urllib.error.HTTPError as e:
+            last_err = e
+            # If CloudFront/WAF blocks urllib's HTTP/1.1 TLS fingerprint with 403, try curl --http2
+            if e.code == 403:
+                try:
+                    log(f"  HTTP 403 on {url} via urllib, retrying with curl --http2...")
+                    return _curl_get_bytes(url, timeout=timeout)
+                except Exception as ce:
+                    last_err = f"{e} (curl fallback: {ce})"
+            if attempt < retries - 1:
+                time.sleep(1.5 * (attempt + 1))
         except Exception as e:
             last_err = e
             if attempt < retries - 1:
-                time.sleep(0.8 * (attempt + 1))
+                time.sleep(1.0 * (attempt + 1))
     raise RuntimeError(f"Failed GET {url}: {last_err}")
 
 
@@ -287,14 +325,16 @@ def extract_csdi_polyline(geom):
 
 
 def fetch_kmb_data():
-    log("Fetching KMB/LWB routes, stops & route-stops...")
-    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
-        f_routes = ex.submit(http_get_json, KMB_ROUTE_URL)
-        f_stops = ex.submit(http_get_json, KMB_STOP_URL)
-        f_rs = ex.submit(http_get_json, KMB_ROUTE_STOP_URL)
-        routes_data = f_routes.result().get("data", [])
-        stops_data = f_stops.result().get("data", [])
-        rs_data = f_rs.result().get("data", [])
+    log("Fetching KMB/LWB routes, stops & route-stops (sequential polite mode)...")
+    routes_data = http_get_json(KMB_ROUTE_URL).get("data", [])
+    time.sleep(0.5)
+    stops_data = http_get_json(KMB_STOP_URL).get("data", [])
+    time.sleep(0.5)
+    try:
+        rs_data = http_get_json(KMB_ROUTE_STOP_URL).get("data", [])
+    except Exception:
+        # Some edge caches prefer trailing slash
+        rs_data = http_get_json(KMB_ROUTE_STOP_URL + "/").get("data", [])
 
     stops_by_id = {}
     for s in stops_data:
