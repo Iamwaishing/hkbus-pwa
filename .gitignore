@@ -1,0 +1,7 @@
+# Generated static datasets & GitHub Pages staging output
+data/
+_site/
+version.json
+.DS_Store
+__pycache__/
+*.pyc

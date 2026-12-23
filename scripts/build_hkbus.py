@@ -1,0 +1,1486 @@
+#!/usr/bin/env python3
+"""
+HKBus Static Data Pipeline (Zero External Dependencies — Python 3 Stdlib Only)
+
+Fetches 100% official Hong Kong Open Data (data.gov.hk & CSDI):
+  1. KMB / LWB routes, stops & route-stops (data.etabus.gov.hk)
+  2. Citybus (CTB) routes, route-stops & stops (rt.data.gov.hk)
+  3. Transport Department ROUTE_BUS.xml & GTFS (static.data.gov.hk)
+     - LWB identification, full & per-stop section fares, two-way section fares
+     - Official journey time, Weekday/Saturday/Sunday-PH headway timetables
+     - Hong Kong public holiday calendar
+  4. CSDI WFS FB_ROUTE_LINE GeoJSON (portal.csdi.gov.hk)
+     - Real road geometry polylines (Douglas-Peucker simplified, 5 decimals)
+
+Outputs compact static JSON shards into --out-dir (default: ./data):
+  - meta.json
+  - routes_summary.json
+  - stops_compact.json
+  - stop_routes_map.json
+  - routes/<route_id>.json
+"""
+
+import argparse
+import concurrent.futures
+import csv
+import datetime
+import http.client
+import io
+import json
+import math
+import os
+import re
+import ssl
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+import zipfile
+from collections import defaultdict
+
+HEADERS = {
+    "User-Agent": "HKBus-Live-Builder/1.0 (+https://github.com/hkbus-pwa)",
+    "Accept": "application/json, application/xml, */*",
+}
+
+KMB_ROUTE_URL = "https://data.etabus.gov.hk/v1/transport/kmb/route/"
+KMB_STOP_URL = "https://data.etabus.gov.hk/v1/transport/kmb/stop"
+KMB_ROUTE_STOP_URL = "https://data.etabus.gov.hk/v1/transport/kmb/route-stop"
+
+CTB_HOST = "rt.data.gov.hk"
+CTB_ROUTE_URL = "https://rt.data.gov.hk/v2/transport/citybus/route/CTB"
+
+TD_ROUTE_XML_URL = "https://static.data.gov.hk/td/routes-fares-xml/ROUTE_BUS.xml"
+TD_GTFS_TC_URL = "https://static.data.gov.hk/td/pt-headway-tc/gtfs.zip"
+
+CSDI_WFS_BASE = (
+    "https://portal.csdi.gov.hk/server/services/common/"
+    "td_rcd_1638844988873_41214/MapServer/WFSServer"
+    "?service=WFS&request=GetFeature&typenames=FB_ROUTE_LINE"
+    "&outputFormat=geojson"
+)
+
+# Known LWB prefixes as secondary fallback when TD XML doesn't match a new route
+LWB_ROUTE_RE = re.compile(
+    r"^(A3\d|A4\d|E3\d|E4\d|N3\d|N4\d|NA3\d|NA4\d|R3\d|R4\d|S1|S64|S65|X3\d|X4\d)[A-Z]?$"
+)
+
+# Thread-local HTTPSConnection for fast keep-alive CTB scraping
+_tls = threading.local()
+_ssl_ctx = ssl.create_default_context()
+
+
+def log(msg):
+    ts = datetime.datetime.now().strftime("%H:%M:%S")
+    print(f"[{ts}] {msg}", flush=True)
+
+
+def http_get_bytes(url, timeout=45, retries=3):
+    last_err = None
+    for attempt in range(retries):
+        try:
+            req = urllib.request.Request(url, headers=HEADERS)
+            with urllib.request.urlopen(req, timeout=timeout, context=_ssl_ctx) as resp:
+                return resp.read()
+        except Exception as e:
+            last_err = e
+            if attempt < retries - 1:
+                time.sleep(0.8 * (attempt + 1))
+    raise RuntimeError(f"Failed GET {url}: {last_err}")
+
+
+def http_get_json(url, timeout=45, retries=3):
+    raw = http_get_bytes(url, timeout=timeout, retries=retries)
+    return json.loads(raw.decode("utf-8-sig"))
+
+
+def ctb_get_json(path, retries=3):
+    """Fast keep-alive HTTPS GET to rt.data.gov.hk."""
+    last_err = None
+    for attempt in range(retries):
+        conn = getattr(_tls, "ctb_conn", None)
+        try:
+            if conn is None:
+                conn = http.client.HTTPSConnection(CTB_HOST, timeout=18, context=_ssl_ctx)
+                _tls.ctb_conn = conn
+            conn.request("GET", path, headers={"User-Agent": HEADERS["User-Agent"], "Connection": "keep-alive"})
+            resp = conn.getresponse()
+            body = resp.read()
+            if resp.status == 200:
+                return json.loads(body.decode("utf-8-sig"))
+            if resp.status == 429 or resp.status >= 500:
+                raise RuntimeError(f"HTTP {resp.status}")
+            return None
+        except Exception as e:
+            last_err = e
+            try:
+                if conn is not None:
+                    conn.close()
+            except Exception:
+                pass
+            _tls.ctb_conn = None
+            if attempt < retries - 1:
+                time.sleep(0.35 * (attempt + 1))
+    return None
+
+
+def haversine_m(lat1, lng1, lat2, lng2):
+    r = 6371000.0
+    p1 = math.radians(lat1)
+    p2 = math.radians(lat2)
+    dp = math.radians(lat2 - lat1)
+    dl = math.radians(lng2 - lng1)
+    a = math.sin(dp / 2.0) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2.0) ** 2
+    return r * 2.0 * math.atan2(math.sqrt(a), math.sqrt(max(0.0, 1.0 - a)))
+
+
+# Pole-code extractor for KMB/LWB stop names e.g. "旺角鐵路站 (MK01-N-1100-0)" or "(ST934)"
+POLE_CODE_RE = re.compile(
+    r"\s*[\(（]([A-Z]{2}\d{2,3}(?:-[A-Z0-9-]+)?|[A-Z]\d{1,3}-[A-Z0-9-]+)[\)）]\s*$"
+)
+EN_KEEP_UPPER = {
+    "MTR", "KMB", "CTB", "LWB", "BBI", "HK", "HKU", "CUHK", "HKUST", "POLY",
+    "I/C", "PTI", "BT", "B/T", "N/B", "S/B", "E/B", "W/B", "II", "III", "IV",
+    "VI", "VII", "VIII", "IX", "HZMB", "KLN", "NT", "TST", "CWB", "SSP",
+    "TKO", "TM", "YL", "TSW", "ST", "TP", "KT", "TW", "KC", "MK", "YMT",
+    "AWE", "VIP", "YMCA", "YWCA", "SOGO", "IFC", "ICC", "APM", "V", "T1", "T2",
+}
+
+
+def clean_en_title(text):
+    """Convert KMB ALL-CAPS English strings into readable Title Case."""
+    s = re.sub(r"\s+", " ", str(text or "").strip())
+    if not s:
+        return ""
+    letters = [c for c in s if c.isalpha()]
+    if not letters:
+        return s
+    upper_ratio = sum(1 for c in letters if c.isupper()) / len(letters)
+    if upper_ratio < 0.75:
+        return s  # Already mixed case (e.g. CTB)
+
+    def repl(match):
+        word = match.group(0)
+        up = word.upper()
+        if up in EN_KEEP_UPPER:
+            return up
+        if len(up) <= 2 and up in ("OF", "TO", "AT", "IN", "ON", "BY", "OR"):
+            return up.lower()
+        return word[0].upper() + word[1:].lower()
+
+    out = re.sub(r"[A-Za-z][A-Za-z0-9/']*", repl, s)
+    # Capitalize very first character
+    if out:
+        out = out[0].upper() + out[1:]
+    return out
+
+
+def clean_stop_name(name_tc, name_en):
+    tc = re.sub(r"\s+", " ", str(name_tc or "").strip())
+    en = re.sub(r"\s+", " ", str(name_en or "").strip())
+    pole = ""
+
+    m_tc = POLE_CODE_RE.search(tc)
+    if m_tc:
+        raw_code = m_tc.group(1)
+        pole = raw_code.split("-")[0]
+        tc = tc[: m_tc.start()].strip()
+
+    m_en = POLE_CODE_RE.search(en)
+    if m_en:
+        if not pole:
+            pole = m_en.group(1).split("-")[0]
+        en = en[: m_en.start()].strip()
+
+    en = clean_en_title(en)
+    return tc or en, en or tc, pole
+
+
+def natural_route_sort_key(route_num):
+    s = str(route_num or "").strip().upper()
+    m = re.match(r"^([A-Z]*)(\d+)(.*)$", s)
+    if not m:
+        return (1, s, 0, "")
+    prefix, num_str, suffix = m.groups()
+    # Pure numeric routes first (prefix == ""), then alphabetical prefixes (A, E, H, N, P, R, S, W, X)
+    return (0 if prefix == "" else 1, prefix, int(num_str), suffix)
+
+
+def simplify_polyline(points, tolerance=0.00011):
+    """Iterative Douglas-Peucker simplification for [[lat, lng], ...]."""
+    n = len(points)
+    if n <= 3:
+        return points
+
+    def perp_dist_sq(p, a, b):
+        ax, ay = a[0], a[1]
+        bx, by = b[0], b[1]
+        px, py = p[0], p[1]
+        dx = bx - ax
+        dy = by - ay
+        if dx == 0.0 and dy == 0.0:
+            return (px - ax) ** 2 + (py - ay) ** 2
+        t = ((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy)
+        t = max(0.0, min(1.0, t))
+        cx = ax + t * dx
+        cy = ay + t * dy
+        return (px - cx) ** 2 + (py - cy) ** 2
+
+    tol_sq = tolerance * tolerance
+    keep = [False] * n
+    keep[0] = True
+    keep[-1] = True
+    stack = [(0, n - 1)]
+
+    while stack:
+        start, end = stack.pop()
+        max_d = -1.0
+        idx = -1
+        a = points[start]
+        b = points[end]
+        for i in range(start + 1, end):
+            d = perp_dist_sq(points[i], a, b)
+            if d > max_d:
+                max_d = d
+                idx = i
+        if max_d > tol_sq and idx != -1:
+            keep[idx] = True
+            stack.append((start, idx))
+            stack.append((idx, end))
+
+    return [points[i] for i in range(n) if keep[i]]
+
+
+def extract_csdi_polyline(geom):
+    """Convert CSDI GeoJSON MultiLineString/LineString ([lng, lat]) to simplified [[lat, lng], ...]."""
+    if not geom:
+        return []
+    gtype = geom.get("type")
+    raw_coords = geom.get("coordinates") or []
+    pts = []
+    if gtype == "LineString":
+        segments = [raw_coords]
+    elif gtype == "MultiLineString":
+        segments = raw_coords
+    else:
+        return []
+
+    for seg in segments:
+        if not seg:
+            continue
+        for c in seg:
+            if len(c) < 2:
+                continue
+            lat = round(float(c[1]), 5)
+            lng = round(float(c[0]), 5)
+            if not pts or pts[-1][0] != lat or pts[-1][1] != lng:
+                pts.append([lat, lng])
+
+    if len(pts) > 4:
+        pts = simplify_polyline(pts, tolerance=0.00012)
+    # Hard cap to keep per-route JSON lightweight
+    if len(pts) > 260:
+        pts = simplify_polyline(pts, tolerance=0.00024)
+    return pts
+
+
+def fetch_kmb_data():
+    log("Fetching KMB/LWB routes, stops & route-stops...")
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+        f_routes = ex.submit(http_get_json, KMB_ROUTE_URL)
+        f_stops = ex.submit(http_get_json, KMB_STOP_URL)
+        f_rs = ex.submit(http_get_json, KMB_ROUTE_STOP_URL)
+        routes_data = f_routes.result().get("data", [])
+        stops_data = f_stops.result().get("data", [])
+        rs_data = f_rs.result().get("data", [])
+
+    stops_by_id = {}
+    for s in stops_data:
+        sid = s.get("stop")
+        if not sid:
+            continue
+        try:
+            lat = round(float(s["lat"]), 6)
+            lng = round(float(s["long"]), 6)
+        except (KeyError, TypeError, ValueError):
+            continue
+        name_tc, name_en, pole = clean_stop_name(s.get("name_tc"), s.get("name_en"))
+        stops_by_id[sid] = {
+            "id": sid,
+            "nameTc": name_tc,
+            "nameEn": name_en,
+            "pole": pole,
+            "lat": lat,
+            "lng": lng,
+        }
+
+    rs_map = defaultdict(list)
+    for row in rs_data:
+        key = (row.get("route", "").strip().upper(), row.get("bound", "").strip().upper(), str(row.get("service_type", "1")).strip())
+        try:
+            seq = int(row["seq"])
+        except (KeyError, ValueError):
+            continue
+        rs_map[key].append((seq, row.get("stop", "")))
+
+    for key in rs_map:
+        rs_map[key].sort(key=lambda x: x[0])
+
+    log(f"  KMB/LWB loaded: {len(routes_data)} route-dirs, {len(stops_by_id)} stops, {len(rs_data)} route-stops")
+    return routes_data, stops_by_id, rs_map
+
+
+def fetch_ctb_data():
+    log("Fetching Citybus (CTB) route list...")
+    routes_data = http_get_json(CTB_ROUTE_URL).get("data", [])
+    route_nums = sorted({r.get("route", "").strip().upper() for r in routes_data if r.get("route")})
+    log(f"  CTB routes found: {len(route_nums)}. Fetching outbound/inbound stop lists...")
+
+    rs_tasks = []
+    for rnum in route_nums:
+        rs_tasks.append((rnum, "O", f"/v2/transport/citybus/route-stop/CTB/{urllib.parse.quote(rnum)}/outbound"))
+        rs_tasks.append((rnum, "I", f"/v2/transport/citybus/route-stop/CTB/{urllib.parse.quote(rnum)}/inbound"))
+
+    ctb_rs = {}
+    unique_stop_ids = set()
+
+    def fetch_rs(task):
+        rnum, bound, path = task
+        res = ctb_get_json(path)
+        items = (res or {}).get("data") or []
+        seq_stops = []
+        for row in items:
+            try:
+                seq = int(row["seq"])
+                sid = str(row["stop"]).strip()
+            except (KeyError, ValueError):
+                continue
+            if sid:
+                seq_stops.append((seq, sid))
+        seq_stops.sort(key=lambda x: x[0])
+        return rnum, bound, seq_stops
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=20) as ex:
+        for rnum, bound, seq_stops in ex.map(fetch_rs, rs_tasks):
+            if seq_stops:
+                ctb_rs[(rnum, bound)] = seq_stops
+                for _, sid in seq_stops:
+                    unique_stop_ids.add(sid)
+
+    log(f"  CTB route-stops loaded: {len(ctb_rs)} active directions, {len(unique_stop_ids)} unique stops. Fetching stop details...")
+
+    stops_by_id = {}
+
+    def fetch_stop(sid):
+        res = ctb_get_json(f"/v2/transport/citybus/stop/{urllib.parse.quote(sid)}")
+        d = (res or {}).get("data")
+        if not d or not d.get("stop"):
+            return None
+        try:
+            lat = round(float(d["lat"]), 6)
+            lng = round(float(d["long"]), 6)
+        except (KeyError, TypeError, ValueError):
+            return None
+        name_tc, name_en, pole = clean_stop_name(d.get("name_tc"), d.get("name_en"))
+        return {
+            "id": str(d["stop"]).strip(),
+            "nameTc": name_tc,
+            "nameEn": name_en,
+            "pole": pole,
+            "lat": lat,
+            "lng": lng,
+        }
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=24) as ex:
+        for st in ex.map(fetch_stop, sorted(unique_stop_ids)):
+            if st:
+                stops_by_id[st["id"]] = st
+
+    log(f"  CTB stops loaded: {len(stops_by_id)} stops")
+    return routes_data, stops_by_id, ctb_rs
+
+
+def fetch_td_route_xml():
+    log("Fetching TD ROUTE_BUS.xml (company codes, full fares, official journey times)...")
+    raw = http_get_bytes(TD_ROUTE_XML_URL, timeout=60)
+    root = ET.fromstring(raw)
+
+    td_routes_by_id = {}
+    td_routes_by_num = defaultdict(list)
+
+    for el in root.findall("ROUTE"):
+        rid = (el.findtext("ROUTE_ID") or "").strip()
+        co = (el.findtext("COMPANY_CODE") or "").strip().upper()
+        rnum = (el.findtext("ROUTE_NAMEE") or el.findtext("ROUTE_NAMEC") or "").strip().upper()
+        if not rid or not rnum:
+            continue
+        if not any(op in co for op in ("KMB", "LWB", "CTB")):
+            continue
+        try:
+            jtime = int(float(el.findtext("JOURNEY_TIME") or 0))
+        except ValueError:
+            jtime = 0
+        try:
+            full_fare = float(el.findtext("FULL_FARE") or 0)
+        except ValueError:
+            full_fare = 0.0
+        rec = {
+            "routeId": rid,
+            "company": co,
+            "route": rnum,
+            "journeyTime": jtime,
+            "fullFare": full_fare,
+            "origTc": (el.findtext("LOC_START_NAMEC") or "").strip(),
+            "origEn": clean_en_title(el.findtext("LOC_START_NAMEE") or ""),
+            "destTc": (el.findtext("LOC_END_NAMEC") or "").strip(),
+            "destEn": clean_en_title(el.findtext("LOC_END_NAMEE") or ""),
+            "specialType": (el.findtext("SPECIAL_TYPE") or "0").strip(),
+            "serviceMode": (el.findtext("SERVICE_MODE") or "R").strip(),
+        }
+        td_routes_by_id[rid] = rec
+        td_routes_by_num[rnum].append(rec)
+
+    log(f"  TD ROUTE_BUS.xml loaded: {len(td_routes_by_id)} KMB/LWB/CTB routes")
+    return td_routes_by_id, td_routes_by_num
+
+
+def hhmmss_to_hhmm(t_str):
+    parts = str(t_str or "").strip().split(":")
+    if len(parts) < 2:
+        return ""
+    try:
+        h = int(parts[0])
+        m = int(parts[1])
+        return f"{h:02d}:{m:02d}"
+    except ValueError:
+        return ""
+
+
+def fetch_td_gtfs(valid_route_ids):
+    log("Fetching TD GTFS (gtfs.zip — section fares, headways, public holidays)...")
+    raw = http_get_bytes(TD_GTFS_TC_URL, timeout=90)
+    zf = zipfile.ZipFile(io.BytesIO(raw))
+
+    # 1. Calendar -> classify each service_id into wk / sat / sun
+    service_bucket = {}
+    with zf.open("calendar.txt") as f:
+        for row in csv.DictReader(io.TextIOWrapper(f, encoding="utf-8-sig")):
+            sid = row.get("service_id", "").strip()
+            mon = row.get("monday") == "1"
+            tue = row.get("tuesday") == "1"
+            wed = row.get("wednesday") == "1"
+            thu = row.get("thursday") == "1"
+            fri = row.get("friday") == "1"
+            sat = row.get("saturday") == "1"
+            sun = row.get("sunday") == "1"
+            buckets = set()
+            if mon or tue or wed or thu or fri:
+                buckets.add("wk")
+            if sat:
+                buckets.add("sat")
+            if sun:
+                buckets.add("sun")
+            service_bucket[sid] = buckets
+
+    # 2. HK Public Holidays from calendar_dates.txt (dates where Sunday service is added or Weekday removed)
+    holidays = set()
+    if "calendar_dates.txt" in zf.namelist():
+        sun_services = {sid for sid, bs in service_bucket.items() if bs == {"sun"}}
+        with zf.open("calendar_dates.txt") as f:
+            for row in csv.DictReader(io.TextIOWrapper(f, encoding="utf-8-sig")):
+                sid = row.get("service_id", "").strip()
+                dt = row.get("date", "").strip()
+                exc = row.get("exception_type", "").strip()
+                if exc == "1" and sid in sun_services and len(dt) == 8:
+                    holidays.add(dt)
+
+    # 3. Section fares from fare_attributes.txt: fare_id = "{route_id}-{route_seq}-{on_seq}-{off_seq}"
+    # Store per (route_id, route_seq, on_seq) -> (max_fare, min_fare)
+    fare_stats = {}
+    with zf.open("fare_attributes.txt") as f:
+        for row in csv.DictReader(io.TextIOWrapper(f, encoding="utf-8-sig")):
+            fid = row.get("fare_id", "").strip()
+            parts = fid.split("-")
+            if len(parts) != 4:
+                continue
+            rid, rseq, on_s, off_s = parts
+            if rid not in valid_route_ids:
+                continue
+            try:
+                price = round(float(row["price"]), 1)
+                rseq_i = int(rseq)
+                on_i = int(on_s)
+            except (ValueError, KeyError):
+                continue
+            k = (rid, rseq_i, on_i)
+            cur = fare_stats.get(k)
+            if cur is None:
+                fare_stats[k] = [price, price]
+            else:
+                if price > cur[0]:
+                    cur[0] = price
+                if price < cur[1]:
+                    cur[1] = price
+
+    # Group fares by (route_id, route_seq) -> {on_seq: (full_from_stop, min_from_stop)}
+    fares_by_rseq = defaultdict(dict)
+    for (rid, rseq_i, on_i), (mx, mn) in fare_stats.items():
+        fares_by_rseq[(rid, rseq_i)][on_i] = (mx, mn)
+
+    # 4. Frequencies + Trips -> headway timetables per (route_id, route_seq)
+    trip_meta = {}
+    with zf.open("trips.txt") as f:
+        for row in csv.DictReader(io.TextIOWrapper(f, encoding="utf-8-sig")):
+            rid = row.get("route_id", "").strip()
+            if rid not in valid_route_ids:
+                continue
+            tid = row.get("trip_id", "").strip()
+            sid = row.get("service_id", "").strip()
+            parts = tid.split("-")
+            if len(parts) < 4:
+                continue
+            try:
+                rseq_i = int(parts[1])
+            except ValueError:
+                continue
+            trip_meta[tid] = (rid, rseq_i, sid, parts[3])
+
+    freq_by_trip = defaultdict(list)
+    with zf.open("frequencies.txt") as f:
+        for row in csv.DictReader(io.TextIOWrapper(f, encoding="utf-8-sig")):
+            tid = row.get("trip_id", "").strip()
+            if tid not in trip_meta:
+                continue
+            st = hhmmss_to_hhmm(row.get("start_time"))
+            et = hhmmss_to_hhmm(row.get("end_time"))
+            try:
+                hw = max(1, round(int(row.get("headway_secs", 0)) / 60))
+            except ValueError:
+                hw = 0
+            if st and et:
+                freq_by_trip[tid].append((st, et, hw))
+
+    # Build schedules per (route_id, route_seq) -> {"wk": [...], "sat": [...], "sun": [...]}
+    raw_sched = defaultdict(lambda: {"wk": set(), "sat": set(), "sun": set()})
+    for tid, (rid, rseq_i, sid, hhmm_raw) in trip_meta.items():
+        buckets = service_bucket.get(sid)
+        if not buckets:
+            continue
+        f_entries = freq_by_trip.get(tid)
+        if f_entries:
+            for st, et, hw in f_entries:
+                for b in buckets:
+                    raw_sched[(rid, rseq_i)][b].add((st, et, hw))
+        else:
+            # Fixed departure time (no frequency row)
+            if len(hhmm_raw) == 4 and hhmm_raw.isdigit():
+                t_fmt = f"{hhmm_raw[:2]}:{hhmm_raw[2:]}"
+                for b in buckets:
+                    raw_sched[(rid, rseq_i)][b].add((t_fmt, t_fmt, 0))
+
+    schedules_by_rseq = {}
+    for k, bmap in raw_sched.items():
+        out = {}
+        for b in ("wk", "sat", "sun"):
+            rows = sorted(bmap[b], key=lambda x: (x[0], x[1], x[2]))
+            # Merge adjacent identical headway blocks or keep clean concise rows
+            merged = []
+            for st, et, hw in rows:
+                if merged and hw > 0 and merged[-1][2] == hw and merged[-1][1] == st:
+                    merged[-1][1] = et
+                elif merged and merged[-1][0] == st and merged[-1][1] == et:
+                    # Prefer smaller headway if overlapping
+                    if hw > 0 and (merged[-1][2] == 0 or hw < merged[-1][2]):
+                        merged[-1][2] = hw
+                else:
+                    merged.append([st, et, hw])
+            if merged:
+                out[b] = merged
+        if out:
+            schedules_by_rseq[k] = out
+
+    # 5. GTFS stop coordinates for accurate route_id <-> KMB/CTB direction alignment
+    gtfs_stop_coords = {}
+    with zf.open("stops.txt") as f:
+        for row in csv.DictReader(io.TextIOWrapper(f, encoding="utf-8-sig")):
+            sid = row.get("stop_id", "").strip()
+            try:
+                gtfs_stop_coords[sid] = (float(row["stop_lat"]), float(row["stop_lon"]))
+            except (ValueError, KeyError):
+                pass
+
+    # Extract stop sequence list per (route_id, route_seq) using first seen trip
+    seen_rseq_trip = {}
+    rseq_stops = defaultdict(list)
+    with zf.open("stop_times.txt") as f:
+        for row in csv.DictReader(io.TextIOWrapper(f, encoding="utf-8-sig")):
+            tid = row.get("trip_id", "").strip()
+            meta = trip_meta.get(tid)
+            if not meta:
+                continue
+            key = (meta[0], meta[1])
+            chosen = seen_rseq_trip.get(key)
+            if chosen is None:
+                seen_rseq_trip[key] = tid
+                chosen = tid
+            if tid != chosen:
+                continue
+            try:
+                seq = int(row["stop_sequence"])
+            except (ValueError, KeyError):
+                continue
+            sid = row.get("stop_id", "").strip()
+            coord = gtfs_stop_coords.get(sid)
+            if coord:
+                rseq_stops[key].append((seq, coord[0], coord[1]))
+
+    for k in rseq_stops:
+        rseq_stops[k].sort(key=lambda x: x[0])
+
+    log(
+        f"  GTFS parsed: {len(fares_by_rseq)} route-dir fares, "
+        f"{len(schedules_by_rseq)} schedules, {len(holidays)} HK holidays"
+    )
+    return fares_by_rseq, schedules_by_rseq, rseq_stops, sorted(holidays)
+
+
+def fetch_csdi_waypoints():
+    log("Fetching CSDI WFS FB_ROUTE_LINE real road waypoints...")
+    page_size = 500
+    offsets = [0, 500, 1000, 1500, 2000, 2500]
+
+    def fetch_page(start_idx):
+        url = f"{CSDI_WFS_BASE}&count={page_size}&startIndex={start_idx}"
+        try:
+            data = http_get_json(url, timeout=60)
+            return data.get("features") or []
+        except Exception as e:
+            log(f"  CSDI page startIndex={start_idx} warning: {e}")
+            return []
+
+    features = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+        for batch in ex.map(fetch_page, offsets):
+            features.extend(batch)
+
+    by_rseq = {}
+    by_route_num = defaultdict(list)
+
+    for feat in features:
+        props = feat.get("properties") or {}
+        rid = str(props.get("ROUTE_ID", "")).strip()
+        rseq = props.get("ROUTE_SEQ")
+        co = str(props.get("COMPANY_CODE", "")).strip().upper()
+        rnum = str(props.get("ROUTE_NAMEE", "")).strip().upper()
+        if not rid or not rnum:
+            continue
+        if not any(op in co for op in ("KMB", "LWB", "CTB")):
+            continue
+        pts = extract_csdi_polyline(feat.get("geometry"))
+        if len(pts) < 2:
+            continue
+        try:
+            rseq_i = int(rseq)
+        except (TypeError, ValueError):
+            rseq_i = 1
+        by_rseq[(rid, rseq_i)] = pts
+        by_route_num[rnum].append({
+            "routeId": rid,
+            "routeSeq": rseq_i,
+            "company": co,
+            "pts": pts,
+        })
+
+    log(f"  CSDI waypoints loaded: {len(by_rseq)} KMB/LWB/CTB route-direction geometries")
+    return by_rseq, by_route_num
+
+
+def classify_kmb_or_lwb(rnum, td_recs):
+    for rec in td_recs:
+        if "LWB" in rec["company"]:
+            return "LWB"
+    if LWB_ROUTE_RE.match(rnum):
+        return "LWB"
+    return "KMB"
+
+
+def build_kmb_stop_objs(seq_stops, stops_by_id):
+    out = []
+    for seq, sid in seq_stops:
+        st = stops_by_id.get(sid)
+        if not st:
+            continue
+        out.append({
+            "id": f"kmb-{sid}",
+            "kmbId": sid,
+            "kmbSeq": seq,
+            "ctbId": None,
+            "ctbSeq": None,
+            "nameTc": st["nameTc"],
+            "nameEn": st["nameEn"],
+            "pole": st["pole"],
+            "lat": st["lat"],
+            "lng": st["lng"],
+            "fare": None,
+            "twoWay": False,
+            "minFare": None,
+            "offsetMins": 0,
+        })
+    return out
+
+
+def build_ctb_stop_objs(seq_stops, stops_by_id):
+    out = []
+    for seq, sid in seq_stops:
+        st = stops_by_id.get(sid)
+        if not st:
+            continue
+        out.append({
+            "id": f"ctb-{sid}",
+            "kmbId": None,
+            "kmbSeq": None,
+            "ctbId": sid,
+            "ctbSeq": seq,
+            "nameTc": st["nameTc"],
+            "nameEn": st["nameEn"],
+            "pole": st["pole"],
+            "lat": st["lat"],
+            "lng": st["lng"],
+            "fare": None,
+            "twoWay": False,
+            "minFare": None,
+            "offsetMins": 0,
+        })
+    return out
+
+
+def direction_endpoints_dist(stops_a, stops_b):
+    if not stops_a or not stops_b:
+        return 1e9
+    d_start = haversine_m(stops_a[0]["lat"], stops_a[0]["lng"], stops_b[0]["lat"], stops_b[0]["lng"])
+    d_end = haversine_m(stops_a[-1]["lat"], stops_a[-1]["lng"], stops_b[-1]["lat"], stops_b[-1]["lng"])
+    return d_start + d_end
+
+
+def merge_joint_stops(kmb_stops, ctb_stops):
+    """
+    Merge KMB and CTB stop sequences for a jointly operated route direction.
+    Pairs stops sequentially within 150m, keeping both kmbId/kmbSeq and ctbId/ctbSeq.
+    """
+    if not kmb_stops:
+        return ctb_stops
+    if not ctb_stops:
+        return kmb_stops
+
+    merged = []
+    ctb_used = set()
+    last_ctb_idx = -1
+
+    for ks in kmb_stops:
+        best_idx = -1
+        best_dist = 155.0
+        # Search forward window first, then small backward lookback
+        start_i = max(0, last_ctb_idx - 1)
+        end_i = min(len(ctb_stops), max(last_ctb_idx + 8, 10))
+        for j in range(start_i, end_i):
+            if j in ctb_used:
+                continue
+            d = haversine_m(ks["lat"], ks["lng"], ctb_stops[j]["lat"], ctb_stops[j]["lng"])
+            if d < best_dist:
+                best_dist = d
+                best_idx = j
+
+        # Fallback: wider search if missed
+        if best_idx == -1:
+            for j in range(len(ctb_stops)):
+                if j in ctb_used:
+                    continue
+                d = haversine_m(ks["lat"], ks["lng"], ctb_stops[j]["lat"], ctb_stops[j]["lng"])
+                if d < 120.0 and d < best_dist:
+                    best_dist = d
+                    best_idx = j
+
+        obj = dict(ks)
+        if best_idx != -1:
+            cs = ctb_stops[best_idx]
+            obj["ctbId"] = cs["ctbId"]
+            obj["ctbSeq"] = cs["ctbSeq"]
+            ctb_used.add(best_idx)
+            # Insert any skipped CTB-only stops before this matched stop
+            for u in range(last_ctb_idx + 1, best_idx):
+                if u not in ctb_used:
+                    ctb_used.add(u)
+                    merged.append(dict(ctb_stops[u]))
+            last_ctb_idx = max(last_ctb_idx, best_idx)
+        merged.append(obj)
+
+    # Append any trailing CTB-only stops (e.g. CTB terminus slightly further)
+    for j in range(last_ctb_idx + 1, len(ctb_stops)):
+        if j not in ctb_used:
+            merged.append(dict(ctb_stops[j]))
+
+    return merged
+
+
+def match_td_rseq(stops, rnum, op_tags, td_routes_by_num, rseq_stops, csdi_by_rseq, csdi_by_rnum):
+    """
+    Match a direction's stops to the best TD (route_id, route_seq) for fares, schedules,
+    journey time, and CSDI road waypoints.
+    """
+    if not stops:
+        return None, None, None, None
+
+    s0 = (stops[0]["lat"], stops[0]["lng"])
+    s1 = (stops[-1]["lat"], stops[-1]["lng"])
+    sm = (stops[len(stops) // 2]["lat"], stops[len(stops) // 2]["lng"])
+
+    candidates = td_routes_by_num.get(rnum, [])
+    best_td = None
+    best_rseq = None
+    best_score = 1e9
+
+    for rec in candidates:
+        rid = rec["routeId"]
+        co = rec["company"]
+        co_match = any(op in co for op in op_tags)
+        co_penalty = 0.0 if co_match else 300.0
+        for rseq in (1, 2):
+            g_stops = rseq_stops.get((rid, rseq))
+            if g_stops and len(g_stops) >= 2:
+                g0 = (g_stops[0][1], g_stops[0][2])
+                g1 = (g_stops[-1][1], g_stops[-1][2])
+                gm = (g_stops[len(g_stops) // 2][1], g_stops[len(g_stops) // 2][2])
+                score = (
+                    haversine_m(s0[0], s0[1], g0[0], g0[1])
+                    + haversine_m(s1[0], s1[1], g1[0], g1[1])
+                    + 0.5 * haversine_m(sm[0], sm[1], gm[0], gm[1])
+                    + co_penalty
+                    + abs(len(stops) - len(g_stops)) * 25.0
+                )
+                if score < best_score:
+                    best_score = score
+                    best_td = rec
+                    best_rseq = rseq
+            else:
+                pts = csdi_by_rseq.get((rid, rseq))
+                if pts and len(pts) >= 2:
+                    score = (
+                        haversine_m(s0[0], s0[1], pts[0][0], pts[0][1])
+                        + haversine_m(s1[0], s1[1], pts[-1][0], pts[-1][1])
+                        + co_penalty
+                    )
+                    if score < best_score:
+                        best_score = score
+                        best_td = rec
+                        best_rseq = rseq
+
+    if best_score > 2500.0:
+        best_td = None
+        best_rseq = None
+
+    # Find CSDI polyline: exact (routeId, routeSeq) first, then route-number geometric match
+    path = None
+    if best_td and best_rseq:
+        path = csdi_by_rseq.get((best_td["routeId"], best_rseq))
+
+    if not path:
+        best_p_score = 1200.0
+        for item in csdi_by_rnum.get(rnum, []):
+            pts = item["pts"]
+            if len(pts) < 2:
+                continue
+            sc = haversine_m(s0[0], s0[1], pts[0][0], pts[0][1]) + haversine_m(s1[0], s1[1], pts[-1][0], pts[-1][1])
+            if sc < best_p_score:
+                best_p_score = sc
+                path = pts
+
+    return best_td, best_rseq, path, (rseq_stops.get((best_td["routeId"], best_rseq)) if best_td and best_rseq else None)
+
+
+def enrich_stops_fares_and_offsets(stops, td_rec, rseq, fares_by_rseq, gtfs_seq_stops):
+    """Attach per-stop section fares, two-way section fare flags, and cumulative offsetMins."""
+    if not stops:
+        return 0.0, 0
+
+    # 1. Per-stop section fares from GTFS
+    dir_full_fare = round(td_rec["fullFare"], 1) if (td_rec and td_rec.get("fullFare")) else 0.0
+    fare_map = fares_by_rseq.get((td_rec["routeId"], rseq)) if (td_rec and rseq) else None
+
+    if fare_map:
+        if gtfs_seq_stops and len(gtfs_seq_stops) >= 2:
+            # Match each stop to nearest GTFS stop_seq
+            for idx, st in enumerate(stops):
+                if idx == len(stops) - 1:
+                    st["fare"] = 0.0
+                    continue
+                best_seq = None
+                best_d = 220.0
+                for gseq, glat, glng in gtfs_seq_stops:
+                    d = haversine_m(st["lat"], st["lng"], glat, glng)
+                    if d < best_d:
+                        best_d = d
+                        best_seq = gseq
+                if best_seq is not None and best_seq in fare_map:
+                    mx, mn = fare_map[best_seq]
+                    st["fare"] = mx
+                    if mn > 0 and mn < mx - 0.05:
+                        st["twoWay"] = True
+                        st["minFare"] = mn
+        else:
+            # Direct sequence index match
+            for idx, st in enumerate(stops):
+                if idx == len(stops) - 1:
+                    st["fare"] = 0.0
+                    continue
+                seq_key = idx + 1
+                if seq_key in fare_map:
+                    mx, mn = fare_map[seq_key]
+                    st["fare"] = mx
+                    if mn > 0 and mn < mx - 0.05:
+                        st["twoWay"] = True
+                        st["minFare"] = mn
+
+        # Fill any unmatched interior stops by carrying forward last known fare
+        last_f = dir_full_fare or (fare_map.get(1, (0.0, 0.0))[0])
+        for idx, st in enumerate(stops):
+            if idx == len(stops) - 1:
+                st["fare"] = 0.0
+            elif st["fare"] is None:
+                st["fare"] = last_f if last_f > 0 else None
+            else:
+                last_f = st["fare"]
+
+        if dir_full_fare <= 0 and stops[0].get("fare"):
+            dir_full_fare = stops[0]["fare"]
+    elif dir_full_fare > 0:
+        for idx, st in enumerate(stops):
+            st["fare"] = 0.0 if idx == len(stops) - 1 else dir_full_fare
+
+    # 2. Cumulative offsetMins weighted by inter-stop distance
+    seg_dists = [0.0]
+    total_dist = 0.0
+    for i in range(1, len(stops)):
+        d = max(120.0, haversine_m(stops[i - 1]["lat"], stops[i - 1]["lng"], stops[i]["lat"], stops[i]["lng"]))
+        total_dist += d
+        seg_dists.append(total_dist)
+
+    jtime = int(td_rec["journeyTime"]) if (td_rec and td_rec.get("journeyTime", 0) > 0) else 0
+    if jtime <= 0:
+        # Estimate ~20 km/h average urban HK bus speed + 30s per stop
+        jtime = max(len(stops), int(round((total_dist / 1000.0) * 3.0 + len(stops) * 0.45)))
+
+    if total_dist > 0:
+        for i, st in enumerate(stops):
+            st["offsetMins"] = int(round((seg_dists[i] / total_dist) * jtime))
+    else:
+        for i, st in enumerate(stops):
+            st["offsetMins"] = i
+
+    return dir_full_fare, jtime
+
+
+def build_variant_label(dir_obj, main_dir, svc_type):
+    if not main_dir:
+        return f"特別班次 ({svc_type})", f"Special ({svc_type})"
+    if dir_obj["destTc"] != main_dir["destTc"]:
+        return f"特別往 {dir_obj['destTc']}", f"Special to {dir_obj['destEn']}"
+    if dir_obj["origTc"] != main_dir["origTc"]:
+        return f"由 {dir_obj['origTc']} 開出", f"From {dir_obj['origEn']}"
+    # Check if there's a distinct stop not in main_dir
+    main_names = {s["nameTc"] for s in main_dir["stops"]}
+    for s in dir_obj["stops"]:
+        if s["nameTc"] not in main_names:
+            return f"特別經 {s['nameTc']}", f"Special via {s['nameEn']}"
+    return f"特別班次 {svc_type}", f"Special {svc_type}"
+
+
+def extract_search_keywords(directions):
+    """Compact bilingual keyword string (termini + sampled key stops) for instant text search."""
+    tokens = []
+    seen = set()
+
+    def add(txt):
+        s = str(txt or "").strip()
+        if not s:
+            return
+        low = s.lower()
+        if low in seen:
+            return
+        seen.add(low)
+        tokens.append(s)
+
+    for d in directions:
+        if d.get("isVariant"):
+            continue
+        add(d.get("origTc"))
+        add(d.get("destTc"))
+        add(d.get("origEn"))
+        add(d.get("destEn"))
+        stops = d.get("stops") or []
+        if len(stops) > 2:
+            # Sample up to 8 evenly spaced intermediate stops so landmarks (紅隧, 旺角, 機場, etc.) match
+            step = max(1, len(stops) // 8)
+            for idx in range(1, len(stops) - 1, step):
+                add(stops[idx]["nameTc"])
+                if len(tokens) < 28:
+                    add(stops[idx]["nameEn"])
+
+    return " ".join(tokens)[:420]
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Build HKBus Live static JSON datasets")
+    parser.add_argument("--out-dir", default="data", help="Output directory (default: data)")
+    args = parser.parse_args()
+
+    t0 = time.time()
+    out_dir = os.path.abspath(args.out_dir)
+    routes_dir = os.path.join(out_dir, "routes")
+    os.makedirs(routes_dir, exist_ok=True)
+
+    # Clear stale route json files
+    for fn in os.listdir(routes_dir):
+        if fn.endswith(".json"):
+            try:
+                os.remove(os.path.join(routes_dir, fn))
+            except OSError:
+                pass
+
+    # Stage 1: Fetch all official sources concurrently
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+        f_kmb = ex.submit(fetch_kmb_data)
+        f_ctb = ex.submit(fetch_ctb_data)
+        f_td_xml = ex.submit(fetch_td_route_xml)
+        f_csdi = ex.submit(fetch_csdi_waypoints)
+
+        kmb_routes_raw, kmb_stops_by_id, kmb_rs_map = f_kmb.result()
+        ctb_routes_raw, ctb_stops_by_id, ctb_rs_map = f_ctb.result()
+        td_routes_by_id, td_routes_by_num = f_td_xml.result()
+        csdi_by_rseq, csdi_by_rnum = f_csdi.result()
+
+    # Stage 2: Parse GTFS (depends on valid TD route IDs)
+    fares_by_rseq, schedules_by_rseq, rseq_stops, hk_holidays = fetch_td_gtfs(set(td_routes_by_id.keys()))
+
+    # Stage 3: Group KMB/LWB & CTB routes by route number
+    kmb_by_num = defaultdict(list)
+    for r in kmb_routes_raw:
+        rnum = (r.get("route") or "").strip().upper()
+        bound = (r.get("bound") or "").strip().upper()
+        svc = str(r.get("service_type") or "1").strip()
+        if not rnum or bound not in ("O", "I"):
+            continue
+        seq_stops = kmb_rs_map.get((rnum, bound, svc))
+        if not seq_stops:
+            continue
+        kmb_by_num[rnum].append({
+            "bound": bound,
+            "svc": svc,
+            "origTc": (r.get("orig_tc") or "").strip(),
+            "origEn": clean_en_title(r.get("orig_en") or ""),
+            "destTc": (r.get("dest_tc") or "").strip(),
+            "destEn": clean_en_title(r.get("dest_en") or ""),
+            "stops": build_kmb_stop_objs(seq_stops, kmb_stops_by_id),
+        })
+
+    ctb_by_num = {}
+    for r in ctb_routes_raw:
+        rnum = (r.get("route") or "").strip().upper()
+        if not rnum:
+            continue
+        o_stops = build_ctb_stop_objs(ctb_rs_map.get((rnum, "O"), []), ctb_stops_by_id)
+        i_stops = build_ctb_stop_objs(ctb_rs_map.get((rnum, "I"), []), ctb_stops_by_id)
+        if not o_stops and not i_stops:
+            continue
+        orig_tc = (r.get("orig_tc") or "").strip()
+        orig_en = clean_en_title(r.get("orig_en") or "")
+        dest_tc = (r.get("dest_tc") or "").strip()
+        dest_en = clean_en_title(r.get("dest_en") or "")
+        dirs = []
+        if o_stops:
+            dirs.append({
+                "bound": "O",
+                "origTc": orig_tc,
+                "origEn": orig_en,
+                "destTc": dest_tc,
+                "destEn": dest_en,
+                "stops": o_stops,
+            })
+        if i_stops:
+            dirs.append({
+                "bound": "I",
+                "origTc": dest_tc,
+                "origEn": dest_en,
+                "destTc": orig_tc,
+                "destEn": orig_en,
+                "stops": i_stops,
+            })
+        ctb_by_num[rnum] = dirs
+
+    # Stage 4: Detect Jointly Operated Routes (KMB/LWB + CTB) vs Separate Same-Number Routes
+    all_route_nums = sorted(set(kmb_by_num.keys()) | set(ctb_by_num.keys()), key=natural_route_sort_key)
+
+    built_routes = []
+    stats = {"kmb": 0, "lwb": 0, "ctb": 0, "joint": 0, "withWaypoints": 0, "totalDirections": 0}
+
+    def finalize_route(route_id, rnum, op_code, ops_list, raw_dirs):
+        # Organize directions: main O (dirId=0), main I (dirId=1), then variants sorted by serviceType
+        # Sort so serviceType '1' comes first
+        raw_dirs.sort(key=lambda d: (0 if d.get("serviceType", "1") == "1" else 1, d.get("dirId", 0), int(d["serviceType"]) if str(d.get("serviceType", "")).isdigit() else 99))
+
+        main_by_dirid = {}
+        for d in raw_dirs:
+            did = d["dirId"]
+            if did not in main_by_dirid:
+                d["isVariant"] = False
+                main_by_dirid[did] = d
+            else:
+                d["isVariant"] = True
+
+        # Ensure dirId=0 and dirId=1 main routes appear first, then variants
+        ordered = []
+        for did in (0, 1):
+            if did in main_by_dirid:
+                ordered.append(main_by_dirid[did])
+        for d in raw_dirs:
+            if d["isVariant"]:
+                lbl_tc, lbl_en = build_variant_label(d, main_by_dirid.get(d["dirId"]), d.get("serviceType", ""))
+                d["variantLabelTc"] = lbl_tc
+                d["variantLabelEn"] = lbl_en
+                ordered.append(d)
+
+        # Enrich each direction with TD fares, schedules, offsets, CSDI waypoints
+        route_has_wp = False
+        max_fare = 0.0
+        for d in ordered:
+            td_rec, td_rseq, path, g_stops = match_td_rseq(
+                d["stops"], rnum, ops_list, td_routes_by_num, rseq_stops, csdi_by_rseq, csdi_by_rnum
+            )
+            dir_fare, jtime = enrich_stops_fares_and_offsets(d["stops"], td_rec, td_rseq, fares_by_rseq, g_stops)
+            d["fare"] = dir_fare
+            d["journeyMins"] = jtime
+            if dir_fare > max_fare:
+                max_fare = dir_fare
+            sched = schedules_by_rseq.get((td_rec["routeId"], td_rseq)) if (td_rec and td_rseq) else None
+            d["schedule"] = sched or {}
+            if path and len(path) >= 2:
+                d["path"] = path
+                route_has_wp = True
+            else:
+                d["path"] = []
+
+        if route_has_wp:
+            stats["withWaypoints"] += 1
+        stats["totalDirections"] += len(ordered)
+
+        # Detect circular
+        main0 = ordered[0]
+        is_circ = (
+            "循環" in main0["destTc"]
+            or "CIRCULAR" in main0["destEn"].upper()
+            or (
+                len(main_by_dirid) == 1
+                and len(main0["stops"]) >= 4
+                and haversine_m(main0["stops"][0]["lat"], main0["stops"][0]["lng"], main0["stops"][-1]["lat"], main0["stops"][-1]["lng"]) < 350.0
+            )
+        )
+
+        # Colors matching Hong Kong transit identity
+        if op_code == "JOINT":
+            color, text_color = "#DC2626", "#FFFFFF"
+        elif op_code == "KMB":
+            color, text_color = "#DC2626", "#FFFFFF"
+        elif op_code == "LWB":
+            color, text_color = "#EA580C", "#FFFFFF"
+        else:
+            color, text_color = "#FACC15", "#111827"
+
+        route_obj = {
+            "id": route_id,
+            "number": rnum,
+            "op": op_code,
+            "ops": ops_list,
+            "color": color,
+            "textColor": text_color,
+            "fare": round(max_fare, 1),
+            "isCircular": is_circ,
+            "directions": ordered,
+        }
+        built_routes.append(route_obj)
+
+    for rnum in all_route_nums:
+        k_entries = kmb_by_num.get(rnum, [])
+        c_entries = ctb_by_num.get(rnum, [])
+        td_recs = td_routes_by_num.get(rnum, [])
+
+        is_joint = False
+        if k_entries and c_entries:
+            # Check TD company code first (KMB+CTB / LWB+CTB)
+            if any(("KMB" in rec["company"] or "LWB" in rec["company"]) and "CTB" in rec["company"] for rec in td_recs):
+                is_joint = True
+            else:
+                # Geometric check: do main KMB and CTB endpoints align within 700m?
+                k_main = [e for e in k_entries if e["svc"] == "1"] or k_entries[:1]
+                for ke in k_main:
+                    for ce in c_entries:
+                        if direction_endpoints_dist(ke["stops"], ce["stops"]) < 1400.0:
+                            is_joint = True
+                            break
+                    if is_joint:
+                        break
+
+        if is_joint:
+            k_op = classify_kmb_or_lwb(rnum, td_recs)
+            ops_list = [k_op, "CTB"]
+            # Group KMB entries by bound
+            raw_dirs = []
+            # Pick which CTB direction aligns best with KMB 'O' and 'I'
+            used_ctb = set()
+            for ke in sorted(k_entries, key=lambda x: (0 if x["svc"] == "1" else 1, 0 if x["bound"] == "O" else 1)):
+                dir_id = 0 if ke["bound"] == "O" else 1
+                matched_ce = None
+                if ke["svc"] == "1":
+                    best_d = 1800.0
+                    for idx_c, ce in enumerate(c_entries):
+                        if idx_c in used_ctb:
+                            continue
+                        dist = direction_endpoints_dist(ke["stops"], ce["stops"])
+                        if dist < best_d:
+                            best_d = dist
+                            matched_ce = (idx_c, ce)
+                else:
+                    # Special KMB variant: still try matching CTB if endpoints very close
+                    best_d = 800.0
+                    for idx_c, ce in enumerate(c_entries):
+                        dist = direction_endpoints_dist(ke["stops"], ce["stops"])
+                        if dist < best_d:
+                            best_d = dist
+                            matched_ce = (idx_c, ce)
+
+                if matched_ce is not None:
+                    idx_c, ce = matched_ce
+                    if ke["svc"] == "1":
+                        used_ctb.add(idx_c)
+                    merged_stops = merge_joint_stops(ke["stops"], ce["stops"])
+                    raw_dirs.append({
+                        "dirId": dir_id,
+                        "serviceType": ke["svc"],
+                        "kmbDir": ke["bound"],
+                        "ctbDir": ce["bound"],
+                        "origTc": ke["origTc"] or ce["origTc"],
+                        "origEn": ke["origEn"] or ce["origEn"],
+                        "destTc": ke["destTc"] or ce["destTc"],
+                        "destEn": ke["destEn"] or ce["destEn"],
+                        "stops": merged_stops,
+                    })
+                else:
+                    raw_dirs.append({
+                        "dirId": dir_id,
+                        "serviceType": ke["svc"],
+                        "kmbDir": ke["bound"],
+                        "ctbDir": None,
+                        "origTc": ke["origTc"],
+                        "origEn": ke["origEn"],
+                        "destTc": ke["destTc"],
+                        "destEn": ke["destEn"],
+                        "stops": ke["stops"],
+                    })
+
+            # Include any unmatched CTB direction
+            for idx_c, ce in enumerate(c_entries):
+                if idx_c not in used_ctb:
+                    dir_id = 0 if ce["bound"] == "O" else 1
+                    raw_dirs.append({
+                        "dirId": dir_id,
+                        "serviceType": "1",
+                        "kmbDir": None,
+                        "ctbDir": ce["bound"],
+                        "origTc": ce["origTc"],
+                        "origEn": ce["origEn"],
+                        "destTc": ce["destTc"],
+                        "destEn": ce["destEn"],
+                        "stops": ce["stops"],
+                    })
+
+            stats["joint"] += 1
+            finalize_route(f"joint-{rnum}", rnum, "JOINT", ops_list, raw_dirs)
+        else:
+            if k_entries:
+                k_op = classify_kmb_or_lwb(rnum, td_recs)
+                raw_dirs = []
+                for ke in k_entries:
+                    dir_id = 0 if ke["bound"] == "O" else 1
+                    raw_dirs.append({
+                        "dirId": dir_id,
+                        "serviceType": ke["svc"],
+                        "kmbDir": ke["bound"],
+                        "ctbDir": None,
+                        "origTc": ke["origTc"],
+                        "origEn": ke["origEn"],
+                        "destTc": ke["destTc"],
+                        "destEn": ke["destEn"],
+                        "stops": ke["stops"],
+                    })
+                stats["lwb" if k_op == "LWB" else "kmb"] += 1
+                finalize_route(f"{k_op.lower()}-{rnum}", rnum, k_op, [k_op], raw_dirs)
+
+            if c_entries:
+                raw_dirs = []
+                for ce in c_entries:
+                    dir_id = 0 if ce["bound"] == "O" else 1
+                    raw_dirs.append({
+                        "dirId": dir_id,
+                        "serviceType": "1",
+                        "kmbDir": None,
+                        "ctbDir": ce["bound"],
+                        "origTc": ce["origTc"],
+                        "origEn": ce["origEn"],
+                        "destTc": ce["destTc"],
+                        "destEn": ce["destEn"],
+                        "stops": ce["stops"],
+                    })
+                stats["ctb"] += 1
+                finalize_route(f"ctb-{rnum}", rnum, "CTB", ["CTB"], raw_dirs)
+
+    # Sort built_routes cleanly (natural HK route order)
+    built_routes.sort(key=lambda r: (natural_route_sort_key(r["number"]), r["id"]))
+
+    # Stage 5: Build routes_summary.json, stops_compact.json, stop_routes_map.json, and per-route files
+    log(f"Writing {len(built_routes)} route shards & compact indexes to {out_dir}...")
+    routes_summary = []
+    stops_registry = {}
+    stop_routes_map = defaultdict(list)
+    seen_stop_route = set()
+
+    for r in built_routes:
+        # Write individual route file
+        r_path = os.path.join(routes_dir, f"{r['id']}.json")
+        with open(r_path, "w", encoding="utf-8") as f:
+            json.dump(r, f, ensure_ascii=False, separators=(",", ":"))
+
+        dirs = r["directions"]
+        main_out = next((d for d in dirs if not d["isVariant"] and d["dirId"] == 0), dirs[0])
+        main_in = next((d for d in dirs if not d["isVariant"] and d["dirId"] == 1), None)
+        out_v = sum(1 for d in dirs if d["isVariant"] and d["dirId"] == 0)
+        in_v = sum(1 for d in dirs if d["isVariant"] and d["dirId"] == 1)
+
+        routes_summary.append({
+            "id": r["id"],
+            "n": r["number"],
+            "op": r["op"],
+            "ops": r["ops"],
+            "c": r["color"],
+            "tc": r["textColor"],
+            "oTc": main_out["origTc"],
+            "oEn": main_out["origEn"],
+            "dTc": main_out["destTc"],
+            "dEn": main_out["destEn"],
+            "iTc": main_in["destTc"] if main_in else "",
+            "iEn": main_in["destEn"] if main_in else "",
+            "iOTc": main_in["origTc"] if main_in else "",
+            "iOEn": main_in["origEn"] if main_in else "",
+            "iIdx": dirs.index(main_in) if main_in else -1,
+            "f": r["fare"],
+            "circ": 1 if r["isCircular"] else 0,
+            "oV": out_v,
+            "iV": in_v,
+            "kw": extract_search_keywords(dirs),
+        })
+
+        # Populate stop index & reverse stop->routes map (main directions + variants)
+        for d_idx, d in enumerate(dirs):
+            # Prioritize main routes in nearby/same-stop board, still include unique variants
+            for st in d["stops"]:
+                if st.get("kmbId"):
+                    sk = f"kmb-{st['kmbId']}"
+                    if sk not in stops_registry:
+                        stops_registry[sk] = [
+                            sk,
+                            st["nameTc"],
+                            st["nameEn"],
+                            st["pole"],
+                            round(st["lat"], 5),
+                            round(st["lng"], 5),
+                            "KMB",
+                            st["kmbId"],
+                        ]
+                    dedup_key = (sk, r["id"], d_idx, st["kmbSeq"])
+                    if dedup_key not in seen_stop_route:
+                        seen_stop_route.add(dedup_key)
+                        stop_routes_map[sk].append([
+                            r["id"],
+                            d_idx,
+                            st["kmbSeq"],
+                            d.get("serviceType", "1"),
+                            d.get("kmbDir") or "O",
+                            st["id"],
+                            1 if d.get("isVariant") else 0,
+                        ])
+
+                if st.get("ctbId"):
+                    sk = f"ctb-{st['ctbId']}"
+                    if sk not in stops_registry:
+                        stops_registry[sk] = [
+                            sk,
+                            st["nameTc"],
+                            st["nameEn"],
+                            st["pole"],
+                            round(st["lat"], 5),
+                            round(st["lng"], 5),
+                            "CTB",
+                            st["ctbId"],
+                        ]
+                    dedup_key = (sk, r["id"], d_idx, st["ctbSeq"])
+                    if dedup_key not in seen_stop_route:
+                        seen_stop_route.add(dedup_key)
+                        stop_routes_map[sk].append([
+                            r["id"],
+                            d_idx,
+                            st["ctbSeq"],
+                            "1",
+                            d.get("ctbDir") or "O",
+                            st["id"],
+                            1 if d.get("isVariant") else 0,
+                        ])
+
+    stops_compact = list(stops_registry.values())
+
+    with open(os.path.join(out_dir, "routes_summary.json"), "w", encoding="utf-8") as f:
+        json.dump(routes_summary, f, ensure_ascii=False, separators=(",", ":"))
+
+    with open(os.path.join(out_dir, "stops_compact.json"), "w", encoding="utf-8") as f:
+        json.dump(stops_compact, f, ensure_ascii=False, separators=(",", ":"))
+
+    with open(os.path.join(out_dir, "stop_routes_map.json"), "w", encoding="utf-8") as f:
+        json.dump(stop_routes_map, f, ensure_ascii=False, separators=(",", ":"))
+
+    now_hk = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8)))
+    meta = {
+        "generatedAt": now_hk.isoformat(timespec="seconds"),
+        "generatedDate": now_hk.strftime("%Y%m%d"),
+        "counts": {
+            "total": len(built_routes),
+            "kmb": stats["kmb"],
+            "lwb": stats["lwb"],
+            "ctb": stats["ctb"],
+            "joint": stats["joint"],
+            "directions": stats["totalDirections"],
+            "stops": len(stops_compact),
+            "withWaypoints": stats["withWaypoints"],
+        },
+        "holidays": hk_holidays,
+    }
+    with open(os.path.join(out_dir, "meta.json"), "w", encoding="utf-8") as f:
+        json.dump(meta, f, ensure_ascii=False, indent=2)
+
+    elapsed = time.time() - t0
+    log(
+        f"Build complete in {elapsed:.1f}s! "
+        f"Total routes={len(built_routes)} (KMB={stats['kmb']}, LWB={stats['lwb']}, CTB={stats['ctb']}, Joint={stats['joint']}), "
+        f"Waypoints={stats['withWaypoints']}/{len(built_routes)}, Stops={len(stops_compact)}"
+    )
+
+
+if __name__ == "__main__":
+    main()
