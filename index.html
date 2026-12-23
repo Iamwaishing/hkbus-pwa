@@ -1663,7 +1663,6 @@
       theme: 'auto',
       colorTheme: 'indigo',
       osmDarkFilter: true,
-      mergeJointEta: true,
       nearbyRadiusM: 500
     };
 
@@ -1704,8 +1703,7 @@
       });
     }
 
-    const initialDetailsCache = {};
-    FALLBACK_HK_ROUTES.forEach(r => { initialDetailsCache[r.id] = r; });
+    const FALLBACK_BY_ID = new Map(FALLBACK_HK_ROUTES.map(r => [r.id, r]));
     const initialSummary = buildFallbackSummary(FALLBACK_HK_ROUTES);
     RoutePrefixIndex.build(initialSummary);
 
@@ -1742,10 +1740,11 @@
 
       // Static dataset caches
       dataConnected: false,
+      dataInitPromise: null,
       meta: null,
       routesSummary: initialSummary,
       routeSummaryById: new Map(initialSummary.map(r => [r.id, r])),
-      routeDetailsCache: initialDetailsCache,
+      routeDetailsCache: {},
       stopsCompact: null,       // Loaded lazily for Nearby & Same-Stop Board
       stopRoutesMap: null,      // Loaded lazily for Nearby & Same-Stop Board
       stopsIndexLoading: null,
@@ -1952,6 +1951,10 @@
         state.routesSummary = summary;
         state.routeSummaryById = new Map(summary.map(r => [r.id, r]));
         RoutePrefixIndex.build(summary);
+        state.routeDetailsCache = {};
+        state.stopsCompact = null;
+        state.stopRoutesMap = null;
+        state.stopsIndexLoading = null;
         state.dataConnected = true;
 
         const badge = document.getElementById('header-data-badge');
@@ -1984,6 +1987,9 @@
     }
 
     async function ensureStopsIndexLoaded() {
+      if (state.dataInitPromise) {
+        try { await state.dataInitPromise; } catch {}
+      }
       if (state.stopsCompact && state.stopRoutesMap) return true;
       if (!state.dataConnected) {
         // Build tiny index from fallback sample
@@ -2029,7 +2035,15 @@
     }
 
     async function fetchRouteDetail(routeId) {
+      if (state.dataInitPromise) {
+        try { await state.dataInitPromise; } catch {}
+      }
       if (state.routeDetailsCache[routeId]) return state.routeDetailsCache[routeId];
+      if (!state.dataConnected && FALLBACK_BY_ID.has(routeId)) {
+        const fb = FALLBACK_BY_ID.get(routeId);
+        state.routeDetailsCache[routeId] = fb;
+        return fb;
+      }
       const res = await fetch(`${HK_CONFIG.dataBaseUrl}/routes/${encodeURIComponent(routeId)}.json`);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
@@ -2213,16 +2227,10 @@
         }
         if (!anyOk && tasks.length > 0) throw new Error('All ETA fetches failed');
 
-        // Sort timed arrivals chronologically, keep remark-only messages at the bottom
+        // Sort timed arrivals chronologically (joint routes always merged by arrival time)
         const timed = combined.filter(e => e.arrivalDate);
         const remarksOnly = combined.filter(e => !e.arrivalDate);
-
-        if (op === 'JOINT' && !state.prefs.mergeJointEta) {
-          // Group by operator when user disables joint merge
-          timed.sort((a, b) => a.co.localeCompare(b.co) || (a.arrivalDate - b.arrivalDate));
-        } else {
-          timed.sort((a, b) => a.arrivalDate - b.arrivalDate);
-        }
+        timed.sort((a, b) => a.arrivalDate - b.arrivalDate);
 
         // Deduplicate remarks-only
         const seenRmk = new Set();
@@ -3698,12 +3706,6 @@
       showToast(t('toast_theme_changed') + t(COLOR_THEMES[colorId].nameKey));
     }
     function toggleOsmDarkFilter() { state.prefs.osmDarkFilter = !state.prefs.osmDarkFilter; savePrefs(); applyOsmDarkFilterClass(); renderPanel({ preserveScroll: true }); }
-    function toggleMergeJointEta() {
-      state.prefs.mergeJointEta = !state.prefs.mergeJointEta;
-      savePrefs();
-      state.stopEtaCache = {}; // Re-sort joint ETAs cleanly on next view
-      renderPanel({ preserveScroll: true });
-    }
     function setNearbyRadius(radiusM) {
       state.prefs.nearbyRadiusM = radiusM;
       savePrefs();
@@ -4267,18 +4269,6 @@
                     <span class="font-mono font-bold text-slate-700 dark:text-slate-200">${escapeHtml(formatMetaDate(state.meta.generatedDate))}</span>
                   </div>` : ''}
               </div>` : ''}
-          </div>
-
-          <!-- HK Exclusive: Merge Joint Route ETAs -->
-          <div class="theme-card p-4 rounded-2xl border flex items-center justify-between gap-3">
-            <div class="min-w-0">
-              <div class="text-xs font-extrabold text-slate-800 dark:text-slate-100">${escapeHtml(t('joint_merge_label'))}</div>
-              <div class="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 leading-relaxed">${escapeHtml(t('joint_merge_desc'))}</div>
-            </div>
-            <button type="button" onclick="toggleMergeJointEta()" role="switch" aria-checked="${state.prefs.mergeJointEta ? 'true' : 'false'}"
-                    class="relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition ${state.prefs.mergeJointEta ? 'accent-bg' : 'theme-muted border'}">
-              <span class="inline-block h-4 w-4 transform rounded-full bg-white shadow transition ${state.prefs.mergeJointEta ? 'translate-x-6' : 'translate-x-1'}"></span>
-            </button>
           </div>
 
           <!-- Nearby Radius -->
@@ -4884,7 +4874,7 @@
       initGlobalSwipeCancelGuards();
       initPullToRefresh();
 
-      bootstrapHkData();
+      state.dataInitPromise = bootstrapHkData();
       requestInitialGpsLocation();
 
       checkForAppUpdate(false);
