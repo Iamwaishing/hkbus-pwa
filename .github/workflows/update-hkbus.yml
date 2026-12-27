@@ -3,6 +3,10 @@ name: Build & Deploy HKBus PWA
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - '**.md'
+      - '.gitignore'
+      - 'worker/**'
   schedule:
     # Daily at 04:30 HKT (20:30 UTC)
     - cron: '30 20 * * *'
@@ -129,3 +133,6 @@ jobs:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
+        with:
+          timeout: 900000
+          reporting_interval: 10000
