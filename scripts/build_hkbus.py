@@ -804,70 +804,199 @@ def direction_endpoints_dist(stops_a, stops_b):
     return d_start + d_end
 
 
-def merge_joint_stops(kmb_stops, ctb_stops):
+def _norm_tc_stop(name):
+    s = str(name or "").strip()
+    # Drop road suffix after comma (CTB style: "香港中央圖書館, 高士威道" -> "香港中央圖書館")
+    base = re.split(r"[,，]", s, maxsplit=1)[0]
+    base = re.sub(r"[\s\(\)（）\-\.\·／/]", "", base)
+    for suf in ("巴士總站", "公共運輸交匯處", "交通交匯處", "轉車站", "總站"):
+        if len(base) > len(suf) + 1 and base.endswith(suf):
+            base = base[: -len(suf)]
+    return base
+
+
+def stop_name_similar(name_a, name_b):
+    a = _norm_tc_stop(name_a)
+    b = _norm_tc_stop(name_b)
+    if len(a) < 2 or len(b) < 2:
+        return False
+    if a in b or b in a:
+        return True
+    # Check any shared 2-char Chinese substring
+    for i in range(len(a) - 1):
+        sub = a[i : i + 2]
+        if sub in b:
+            return True
+    return False
+
+
+def align_kmb_to_ctb(kmb_stops, ctb_stops):
+    """
+    Optimal monotonic DP alignment from kmb_stops to ctb_stops.
+    Returns dict {kmb_idx: ctb_idx} maximizing matched count, then minimizing total cost.
+    Never injects unmatched CTB stops (which are often other variants concatenated by CTB's flat API).
+    """
+    m = len(kmb_stops)
+    n = len(ctb_stops)
+    if m == 0 or n == 0:
+        return {}
+
+    # Precompute candidate edges per KMB stop
+    edges = []
+    for i in range(m):
+        ks = kmb_stops[i]
+        klat, klng, kname = ks["lat"], ks["lng"], ks.get("nameTc", "")
+        row = []
+        for j in range(n):
+            cs = ctb_stops[j]
+            d = haversine_m(klat, klng, cs["lat"], cs["lng"])
+            if d > 320.0:
+                continue
+            sim = stop_name_similar(kname, cs.get("nameTc", ""))
+            if d <= 185.0:
+                cost = max(0.0, d - (45.0 if sim else 0.0))
+                row.append((j, cost))
+            elif sim:
+                cost = max(0.0, d - 30.0)
+                row.append((j, cost))
+        edges.append(row)
+
+    # DP table: (matched_count, -total_cost)
+    # Using flat 1D row updates + backpointers for speed
+    dp_cnt = [[0] * (n + 1) for _ in range(m + 1)]
+    dp_neg = [[0.0] * (n + 1) for _ in range(m + 1)]
+    # choice: 0=skip kmb (up), 1=skip ctb (left), 2=match (diag)
+    choice = [[0] * (n + 1) for _ in range(m + 1)]
+
+    for i in range(1, m + 1):
+        edge_map = dict(edges[i - 1])
+        prev_cnt_row = dp_cnt[i - 1]
+        prev_neg_row = dp_neg[i - 1]
+        cur_cnt_row = dp_cnt[i]
+        cur_neg_row = dp_neg[i]
+        cur_ch_row = choice[i]
+
+        for j in range(1, n + 1):
+            # Option 0: skip kmb[i-1]
+            best_c = prev_cnt_row[j]
+            best_n = prev_neg_row[j]
+            best_op = 0
+
+            # Option 1: skip ctb[j-1]
+            lc = cur_cnt_row[j - 1]
+            ln = cur_neg_row[j - 1]
+            if lc > best_c or (lc == best_c and ln > best_n):
+                best_c = lc
+                best_n = ln
+                best_op = 1
+
+            # Option 2: match kmb[i-1] with ctb[j-1]
+            cost = edge_map.get(j - 1)
+            if cost is not None:
+                mc = prev_cnt_row[j - 1] + 1
+                mn = prev_neg_row[j - 1] - cost
+                if mc > best_c or (mc == best_c and mn > best_n):
+                    best_c = mc
+                    best_n = mn
+                    best_op = 2
+
+            cur_cnt_row[j] = best_c
+            cur_neg_row[j] = best_n
+            cur_ch_row[j] = best_op
+
+    mapping = {}
+    i, j = m, n
+    while i > 0 and j > 0:
+        op = choice[i][j]
+        if op == 2:
+            mapping[i - 1] = j - 1
+            i -= 1
+            j -= 1
+        elif op == 1:
+            j -= 1
+        else:
+            i -= 1
+
+    return mapping
+
+
+def merge_joint_stops(kmb_stops, ctb_stops, precomputed_mapping=None):
     """
     Merge KMB and CTB stop sequences for a jointly operated route direction.
-    Pairs stops sequentially within 150m, keeping both kmbId/kmbSeq and ctbId/ctbSeq.
+    Uses KMB's exact per-service_type stop sequence as canonical and attaches matching
+    ctbId/ctbSeq via monotonic DP alignment, preventing CTB's flat multi-variant API
+    from polluting a direction with stops belonging to other variants.
     """
     if not kmb_stops:
         return ctb_stops
     if not ctb_stops:
         return kmb_stops
 
+    mapping = precomputed_mapping if precomputed_mapping is not None else align_kmb_to_ctb(kmb_stops, ctb_stops)
     merged = []
-    ctb_used = set()
-    last_ctb_idx = -1
-
-    for ks in kmb_stops:
-        best_idx = -1
-        best_dist = 155.0
-        # Search forward window first, then small backward lookback
-        start_i = max(0, last_ctb_idx - 1)
-        end_i = min(len(ctb_stops), max(last_ctb_idx + 8, 10))
-        for j in range(start_i, end_i):
-            if j in ctb_used:
-                continue
-            d = haversine_m(ks["lat"], ks["lng"], ctb_stops[j]["lat"], ctb_stops[j]["lng"])
-            if d < best_dist:
-                best_dist = d
-                best_idx = j
-
-        # Fallback: wider search if missed
-        if best_idx == -1:
-            for j in range(len(ctb_stops)):
-                if j in ctb_used:
-                    continue
-                d = haversine_m(ks["lat"], ks["lng"], ctb_stops[j]["lat"], ctb_stops[j]["lng"])
-                if d < 120.0 and d < best_dist:
-                    best_dist = d
-                    best_idx = j
-
+    for idx, ks in enumerate(kmb_stops):
         obj = dict(ks)
-        if best_idx != -1:
-            cs = ctb_stops[best_idx]
+        c_idx = mapping.get(idx)
+        if c_idx is not None:
+            cs = ctb_stops[c_idx]
             obj["ctbId"] = cs["ctbId"]
             obj["ctbSeq"] = cs["ctbSeq"]
-            ctb_used.add(best_idx)
-            # Insert any skipped CTB-only stops before this matched stop
-            for u in range(last_ctb_idx + 1, best_idx):
-                if u not in ctb_used:
-                    ctb_used.add(u)
-                    merged.append(dict(ctb_stops[u]))
-            last_ctb_idx = max(last_ctb_idx, best_idx)
         merged.append(obj)
-
-    # Append any trailing CTB-only stops (e.g. CTB terminus slightly further)
-    for j in range(last_ctb_idx + 1, len(ctb_stops)):
-        if j not in ctb_used:
-            merged.append(dict(ctb_stops[j]))
-
     return merged
 
 
-def match_td_rseq(stops, rnum, op_tags, td_routes_by_num, rseq_stops, csdi_by_rseq, csdi_by_rnum):
+def _monotonic_coord_coverage(src_coords, dst_coords, max_dist_m=220.0):
+    """
+    Fraction of src_coords that appear monotonically in order within dst_coords (<= max_dist_m).
+    Returns (coverage_ratio, avg_matched_dist).
+    """
+    if not src_coords or not dst_coords:
+        return 0.0, 1e9
+    # Sample up to 14 evenly spaced coordinates from src_coords
+    n = len(src_coords)
+    if n <= 14:
+        sample = src_coords
+    else:
+        idxs = sorted({round(i * (n - 1) / 13.0) for i in range(14)})
+        sample = [src_coords[i] for i in idxs]
+
+    last_j = -1
+    matched = 0
+    total_d = 0.0
+    for slat, slng in sample:
+        best_j = -1
+        best_d = max_dist_m
+        for j in range(last_j + 1, len(dst_coords)):
+            d = haversine_m(slat, slng, dst_coords[j][0], dst_coords[j][1])
+            if d < best_d:
+                best_d = d
+                best_j = j
+        if best_j != -1:
+            matched += 1
+            total_d += best_d
+            last_j = best_j
+
+    cov = matched / len(sample)
+    avg_d = (total_d / matched) if matched > 0 else 1e9
+    return cov, avg_d
+
+
+def match_td_rseq(
+    stops,
+    rnum,
+    op_tags,
+    td_routes_by_num,
+    rseq_stops,
+    csdi_by_rseq,
+    csdi_by_rnum,
+    schedules_by_rseq=None,
+    is_variant=False,
+):
     """
     Match a direction's stops to the best TD (route_id, route_seq) for fares, schedules,
     journey time, and CSDI road waypoints.
+    Supports both exact endpoint matching and monotonic subsequence coverage (for CTB
+    circular routes split into outbound/inbound halves and CTB multi-variant stop lists).
     """
     if not stops:
         return None, None, None, None
@@ -875,8 +1004,11 @@ def match_td_rseq(stops, rnum, op_tags, td_routes_by_num, rseq_stops, csdi_by_rs
     s0 = (stops[0]["lat"], stops[0]["lng"])
     s1 = (stops[-1]["lat"], stops[-1]["lng"])
     sm = (stops[len(stops) // 2]["lat"], stops[len(stops) // 2]["lng"])
+    s_coords = [(st["lat"], st["lng"]) for st in stops]
 
     candidates = td_routes_by_num.get(rnum, [])
+    has_co_match = any(any(op in rec["company"] for op in op_tags) for rec in candidates)
+
     best_td = None
     best_rseq = None
     best_score = 1e9
@@ -885,8 +1017,18 @@ def match_td_rseq(stops, rnum, op_tags, td_routes_by_num, rseq_stops, csdi_by_rs
         rid = rec["routeId"]
         co = rec["company"]
         co_match = any(op in co for op in op_tags)
-        co_penalty = 0.0 if co_match else 300.0
+        if has_co_match and not co_match:
+            continue
+        co_penalty = 0.0 if co_match else 4000.0
+        spec_penalty = 0.0
+        if not is_variant and rec.get("specialType", "0") != "0":
+            spec_penalty = 160.0
+        elif is_variant and rec.get("specialType", "0") == "0":
+            spec_penalty = 40.0
+
         for rseq in (1, 2):
+            sched_days = len((schedules_by_rseq or {}).get((rid, rseq)) or {})
+            sched_bonus = (-45.0 * sched_days) if not is_variant else (-20.0 * sched_days)
             g_stops = rseq_stops.get((rid, rseq))
             if g_stops and len(g_stops) >= 2:
                 g0 = (g_stops[0][1], g_stops[0][2])
@@ -897,7 +1039,9 @@ def match_td_rseq(stops, rnum, op_tags, td_routes_by_num, rseq_stops, csdi_by_rs
                     + haversine_m(s1[0], s1[1], g1[0], g1[1])
                     + 0.5 * haversine_m(sm[0], sm[1], gm[0], gm[1])
                     + co_penalty
-                    + abs(len(stops) - len(g_stops)) * 25.0
+                    + spec_penalty
+                    + sched_bonus
+                    + abs(len(stops) - len(g_stops)) * 22.0
                 )
                 if score < best_score:
                     best_score = score
@@ -910,6 +1054,8 @@ def match_td_rseq(stops, rnum, op_tags, td_routes_by_num, rseq_stops, csdi_by_rs
                         haversine_m(s0[0], s0[1], pts[0][0], pts[0][1])
                         + haversine_m(s1[0], s1[1], pts[-1][0], pts[-1][1])
                         + co_penalty
+                        + spec_penalty
+                        + sched_bonus
                     )
                     if score < best_score:
                         best_score = score
@@ -919,6 +1065,59 @@ def match_td_rseq(stops, rnum, op_tags, td_routes_by_num, rseq_stops, csdi_by_rs
     if best_score > 2500.0:
         best_td = None
         best_rseq = None
+
+    # Fallback / upgrade via monotonic stop subsequence coverage:
+    # Handles (a) CTB circular routes split into O/I halves vs TD single circular rseq=1,
+    # and (b) CTB flat multi-variant stop lists where endpoints or midpoint shifted,
+    # and (c) pure-CTB regular directions that accidentally matched a specialType!=0 short trip.
+    is_pure_ctb = (op_tags == ["CTB"])
+    need_subseq = (best_td is None) or (
+        is_pure_ctb and not is_variant and best_td.get("specialType", "0") != "0"
+    )
+    if need_subseq and candidates:
+        sub_best_td = None
+        sub_best_rseq = None
+        sub_best_score = -1e9
+
+        for rec in candidates:
+            rid = rec["routeId"]
+            co = rec["company"]
+            if has_co_match and not any(op in co for op in op_tags):
+                continue
+            is_reg = (rec.get("specialType", "0") == "0")
+            for rseq in (1, 2):
+                g_stops = rseq_stops.get((rid, rseq))
+                if not g_stops or len(g_stops) < 2:
+                    continue
+                g_coords = [(g[1], g[2]) for g in g_stops]
+                cov_s_in_g, avg_d1 = _monotonic_coord_coverage(s_coords, g_coords, 230.0)
+                cov_g_in_s, avg_d2 = _monotonic_coord_coverage(g_coords, s_coords, 230.0)
+                max_cov = max(cov_s_in_g, cov_g_in_s)
+                if max_cov < 0.65:
+                    continue
+                sched_days = len((schedules_by_rseq or {}).get((rid, rseq)) or {})
+                avg_d = avg_d1 if cov_s_in_g >= cov_g_in_s else avg_d2
+                # Bonus if either origin or destination matches TD terminus closely
+                d0 = haversine_m(s0[0], s0[1], g_coords[0][0], g_coords[0][1])
+                d1 = haversine_m(s1[0], s1[1], g_coords[-1][0], g_coords[-1][1])
+                end_bonus = (0.12 if d0 < 300.0 else 0.0) + (0.12 if d1 < 300.0 else 0.0)
+                sc = (
+                    max_cov * 100.0
+                    + (cov_s_in_g + cov_g_in_s) * 15.0
+                    + (22.0 if (not is_variant and is_reg) else 0.0)
+                    + (sched_days * 6.0)
+                    + end_bonus * 25.0
+                    - (avg_d / 50.0)
+                )
+                if sc > sub_best_score:
+                    sub_best_score = sc
+                    sub_best_td = rec
+                    sub_best_rseq = rseq
+
+        if sub_best_td is not None:
+            if best_td is None or (sub_best_td.get("specialType", "0") == "0" and best_td.get("specialType", "0") != "0"):
+                best_td = sub_best_td
+                best_rseq = sub_best_rseq
 
     # Find CSDI polyline: exact (routeId, routeSeq) first, then route-number geometric match
     path = None
@@ -950,18 +1149,31 @@ def enrich_stops_fares_and_offsets(stops, td_rec, rseq, fares_by_rseq, gtfs_seq_
 
     if fare_map:
         if gtfs_seq_stops and len(gtfs_seq_stops) >= 2:
-            # Match each stop to nearest GTFS stop_seq
+            # Match each stop monotonically first (prevents circular return stops matching outbound side)
+            last_g_idx = -1
             for idx, st in enumerate(stops):
                 if idx == len(stops) - 1:
                     st["fare"] = 0.0
                     continue
                 best_seq = None
+                best_g_idx = -1
                 best_d = 220.0
-                for gseq, glat, glng in gtfs_seq_stops:
+                for g_i in range(max(0, last_g_idx), len(gtfs_seq_stops)):
+                    gseq, glat, glng = gtfs_seq_stops[g_i]
                     d = haversine_m(st["lat"], st["lng"], glat, glng)
                     if d < best_d:
                         best_d = d
                         best_seq = gseq
+                        best_g_idx = g_i
+                if best_seq is None:
+                    for g_i, (gseq, glat, glng) in enumerate(gtfs_seq_stops):
+                        d = haversine_m(st["lat"], st["lng"], glat, glng)
+                        if d < best_d:
+                            best_d = d
+                            best_seq = gseq
+                            best_g_idx = g_i
+                if best_g_idx != -1:
+                    last_g_idx = max(last_g_idx, best_g_idx)
                 if best_seq is not None and best_seq in fare_map:
                     mx, mn = fare_map[best_seq]
                     st["fare"] = mx
@@ -1195,7 +1407,15 @@ def main():
         max_fare = 0.0
         for d in ordered:
             td_rec, td_rseq, path, g_stops = match_td_rseq(
-                d["stops"], rnum, ops_list, td_routes_by_num, rseq_stops, csdi_by_rseq, csdi_by_rnum
+                d["stops"],
+                rnum,
+                ops_list,
+                td_routes_by_num,
+                rseq_stops,
+                csdi_by_rseq,
+                csdi_by_rnum,
+                schedules_by_rseq=schedules_by_rseq,
+                is_variant=bool(d.get("isVariant")),
             )
             dir_fare, jtime = enrich_stops_fares_and_offsets(d["stops"], td_rec, td_rseq, fares_by_rseq, g_stops)
             d["fare"] = dir_fare
@@ -1273,36 +1493,37 @@ def main():
         if is_joint:
             k_op = classify_kmb_or_lwb(rnum, td_recs)
             ops_list = [k_op, "CTB"]
-            # Group KMB entries by bound
             raw_dirs = []
-            # Pick which CTB direction aligns best with KMB 'O' and 'I'
             used_ctb = set()
+            ctb_covered = defaultdict(set)
+
             for ke in sorted(k_entries, key=lambda x: (0 if x["svc"] == "1" else 1, 0 if x["bound"] == "O" else 1)):
                 dir_id = 0 if ke["bound"] == "O" else 1
-                matched_ce = None
-                if ke["svc"] == "1":
-                    best_d = 1800.0
-                    for idx_c, ce in enumerate(c_entries):
-                        if idx_c in used_ctb:
-                            continue
-                        dist = direction_endpoints_dist(ke["stops"], ce["stops"])
-                        if dist < best_d:
-                            best_d = dist
-                            matched_ce = (idx_c, ce)
-                else:
-                    # Special KMB variant: still try matching CTB if endpoints very close
-                    best_d = 800.0
-                    for idx_c, ce in enumerate(c_entries):
-                        dist = direction_endpoints_dist(ke["stops"], ce["stops"])
-                        if dist < best_d:
-                            best_d = dist
-                            matched_ce = (idx_c, ce)
+                k_len = len(ke["stops"])
+                best_match = None
+                best_key = None
 
-                if matched_ce is not None:
-                    idx_c, ce = matched_ce
-                    if ke["svc"] == "1":
+                for idx_c, ce in enumerate(c_entries):
+                    mapping = align_kmb_to_ctb(ke["stops"], ce["stops"])
+                    matched_n = len(mapping)
+                    if k_len == 0:
+                        continue
+                    k_cov = matched_n / k_len
+                    min_req = 1 if k_len == 1 else 2
+                    if matched_n < min_req or k_cov < 0.55:
+                        continue
+                    ep_dist = direction_endpoints_dist(ke["stops"], ce["stops"])
+                    cand_key = (round(k_cov, 4), matched_n, -ep_dist)
+                    if best_key is None or cand_key > best_key:
+                        best_key = cand_key
+                        best_match = (idx_c, ce, mapping)
+
+                if best_match is not None:
+                    idx_c, ce, mapping = best_match
+                    ctb_covered[idx_c].update(mapping.values())
+                    if ke["svc"] == "1" or (ce["stops"] and len(ctb_covered[idx_c]) / len(ce["stops"]) >= 0.65):
                         used_ctb.add(idx_c)
-                    merged_stops = merge_joint_stops(ke["stops"], ce["stops"])
+                    merged_stops = merge_joint_stops(ke["stops"], ce["stops"], precomputed_mapping=mapping)
                     raw_dirs.append({
                         "dirId": dir_id,
                         "serviceType": ke["svc"],
