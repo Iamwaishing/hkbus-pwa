@@ -2415,21 +2415,36 @@
         renderPanel({ preserveScroll: true });
       }
 
-      // Immediately fetch ETAs for top 10 visible items (using batch KMB stop-eta!)
-      const visibleBatch = getFilteredNearbyItems().slice(0, 12);
+      // Immediately fetch ETAs for top visible items (using batch KMB stop-eta!)
+      const visibleBatch = getFilteredNearbyItems().slice(0, 16);
       await fetchEtasForNearbyItems(visibleBatch, forceEta);
+    }
+
+    function getNearbyItemSortTier(it) {
+      const entry = getLiveEtaEntry(it.routeId, it.dirIdx, it.stopId);
+      if (!entry || (entry.loading && entry.etas.length === 0)) return 1; // Still loading / unfetched
+      const hasUpcoming = Array.isArray(entry.etas) && entry.etas.some(d => d && d.arrivalDate);
+      return hasUpcoming ? 0 : 2; // 0 = active upcoming bus, 2 = no bus / past service hours
     }
 
     function getFilteredNearbyItems() {
       const f = state.nearbyFilter;
-      if (f === 'all') return state.nearbyItems;
-      return state.nearbyItems.filter(it => {
-        const op = it.summary.op;
-        if (f === 'kmb') return op === 'KMB' || op === 'LWB' || op === 'JOINT';
-        if (f === 'ctb') return op === 'CTB' || op === 'JOINT';
-        if (f === 'joint') return op === 'JOINT';
-        return true;
+      const list = f === 'all'
+        ? state.nearbyItems.slice()
+        : state.nearbyItems.filter(it => {
+            const op = it.summary.op;
+            if (f === 'kmb') return op === 'KMB' || op === 'LWB' || op === 'JOINT';
+            if (f === 'ctb') return op === 'CTB' || op === 'JOINT';
+            if (f === 'joint') return op === 'JOINT';
+            return true;
+          });
+      list.sort((a, b) => {
+        const ta = getNearbyItemSortTier(a);
+        const tb = getNearbyItemSortTier(b);
+        if (ta !== tb) return ta - tb;
+        return a.distM - b.distM;
       });
+      return list;
     }
 
     async function fetchEtasForNearbyItems(items, force = false) {
@@ -2488,9 +2503,48 @@
 
     function updateNearbyCardEtasInDom() {
       const items = getFilteredNearbyItems();
+      const listEl = document.getElementById('nearby-cards-list');
+      const cardByKey = new Map();
+      const currentOrder = [];
+
+      if (listEl) {
+        for (const child of listEl.children) {
+          const k = child.getAttribute('data-nearby-key');
+          if (k) {
+            cardByKey.set(k, child);
+            currentOrder.push(k);
+          }
+        }
+      }
+
       for (const it of items) {
         const el = document.getElementById(`nearby-eta-${it.rdKey}`);
         if (el) el.innerHTML = renderNearbyItemEtaHtml(it);
+        const card = cardByKey.get(it.rdKey);
+        if (card) {
+          card.classList.toggle('opacity-60', getNearbyItemSortTier(it) === 2);
+        }
+      }
+
+      if (listEl && cardByKey.size > 0) {
+        const needsReorder = items.some((it, i) => currentOrder[i] !== it.rdKey);
+        if (needsReorder) {
+          const scrollEl = document.querySelector('#panel-content [data-scroll-area]');
+          const prevScrollTop = scrollEl ? scrollEl.scrollTop : 0;
+          const frag = document.createDocumentFragment();
+          for (const it of items) {
+            const card = cardByKey.get(it.rdKey);
+            if (card) frag.appendChild(card);
+          }
+          listEl.appendChild(frag);
+          if (scrollEl) scrollEl.scrollTop = prevScrollTop;
+        }
+      }
+
+      // If pushing out-of-service routes down pulled unfetched routes into the top viewport, fetch them too
+      const unfetchedTop = items.slice(0, 14).filter(it => !getLiveEtaEntry(it.routeId, it.dirIdx, it.stopId));
+      if (unfetchedTop.length > 0) {
+        fetchEtasForNearbyItems(unfetchedTop.slice(0, 10), false);
       }
     }
 
@@ -3750,7 +3804,7 @@
     function setNearbyFilter(f) {
       state.nearbyFilter = f;
       renderPanel({ preserveScroll: false });
-      const visible = getFilteredNearbyItems().slice(0, 12);
+      const visible = getFilteredNearbyItems().slice(0, 16);
       fetchEtasForNearbyItems(visible, false);
     }
 
@@ -3939,10 +3993,11 @@
           const dest = isInbound ? locText(s.iTc, s.iEn) : locText(s.dTc, s.dEn);
           const stopName = locText(it.stopNameTc, it.stopNameEn);
           const etaHtml = renderNearbyItemEtaHtml(it);
+          const isInactive = getNearbyItemSortTier(it) === 2;
           return `
             <button type="button" data-nearby-key="${escapeHtml(it.rdKey)}"
                     onclick="openRoute('${escapeHtml(it.routeId)}', ${it.dirIdx}, '${escapeHtml(it.stopId)}', true)"
-                    class="theme-card theme-card-interactive w-full text-left p-3 rounded-2xl border shadow-sm flex items-center gap-3 active:scale-[0.99] transition">
+                    class="theme-card theme-card-interactive w-full text-left p-3 rounded-2xl border shadow-sm flex items-center gap-3 active:scale-[0.99] transition ${isInactive ? 'opacity-60' : ''}">
               ${renderRouteBadgeHtml(s.n, s.op, s.ops, s.c, s.tc, 'min-w-[54px] h-11 text-base')}
               <div class="min-w-0 flex-1">
                 <div class="flex items-center gap-1">
@@ -3969,7 +4024,7 @@
               </span>
               <button type="button" onclick="refreshNearbyStops(true)" class="accent-text font-bold hover:underline">↻ ${escapeHtml(t('refresh_eta'))}</button>
             </div>
-            ${cards}
+            <div id="nearby-cards-list" class="space-y-2.5">${cards}</div>
           </div>`;
       }
 
