@@ -999,6 +999,15 @@
         data_breakdown_label: '營辦商分佈',
         variant_main: '常規主線',
         variant_generic: '特別班次',
+        variant_out_of_service: '此特別班次現非服務時間',
+        variant_main_out_of_service: '常規主線現非服務時間',
+        variant_now_running: '現正行駛',
+        variant_service_hours: '服務時間',
+        variant_skips_stop: '不停此站',
+        variant_etc: '等',
+        variant_day_wk: '平日',
+        variant_day_sat: '星期六',
+        variant_day_sun: '假日',
         loading_route: '載入路線車站中...',
         route_load_error: '無法載入該路線資料，請稍後再試',
         routes_truncated_hint: '顯示前 {shown} 條（共 {total} 條），用鍵盤或文字搜尋更快搵到',
@@ -1202,6 +1211,15 @@
         data_breakdown_label: 'Operators',
         variant_main: 'Main Route',
         variant_generic: 'Special',
+        variant_out_of_service: 'Special departure not in service',
+        variant_main_out_of_service: 'Main route not in service',
+        variant_now_running: 'Now running',
+        variant_service_hours: 'Service hours',
+        variant_skips_stop: 'skips this stop',
+        variant_etc: 'etc.',
+        variant_day_wk: 'Mon–Fri',
+        variant_day_sat: 'Sat',
+        variant_day_sun: 'Sun/PH',
         loading_route: 'Loading route stops...',
         route_load_error: 'Unable to load route data. Please try again.',
         routes_truncated_hint: 'Showing first {shown} of {total} routes — use keypad or text search to filter',
@@ -2221,15 +2239,33 @@
         .replace(/峯/g, '峰')
         .replace(/滙/g, '匯')
         .replace(/邨/g, '村')
+        .replace(/渡輪碼頭/g, '碼頭')
         .replace(/[\(（]\s*循環線\s*[\)）]/g, '')
         .replace(/[\s\(\)（）\-\.\·／/]/g, '')
+        .replace(/^(.{2,3})\1/, '$1')
         .replace(/(?:巴士總站|公共運輸交匯處|交通交匯處|總站)$/, '');
     }
 
-    function destMatchScore(ed, target) {
-      if (!ed || !target) return 0;
-      if (ed === target) return 1000 + target.length;
-      if (ed.includes(target) || target.includes(ed)) return Math.min(ed.length, target.length);
+    function extractDestParts(rawDest) {
+      return String(rawDest || '')
+        .split(/[\/／]/)
+        .map(p => normCtbDestTc(p))
+        .filter(p => p.length >= 2);
+    }
+
+    function destMatchScore(ed, targetNorm, targetRaw = '') {
+      if (!ed || !targetNorm) return 0;
+      if (ed === targetNorm) return 1000 + targetNorm.length;
+      if (ed.includes(targetNorm) || targetNorm.includes(ed)) return 100 + Math.min(ed.length, targetNorm.length);
+      if (targetRaw && /[\/／]/.test(targetRaw)) {
+        const parts = extractDestParts(targetRaw);
+        let best = 0;
+        for (const p of parts) {
+          if (ed === p) best = Math.max(best, 800 + p.length);
+          else if (ed.includes(p) || p.includes(ed)) best = Math.max(best, 500 + Math.min(ed.length, p.length));
+        }
+        if (best > 0) return best;
+      }
       return 0;
     }
 
@@ -2250,28 +2286,255 @@
       const curDest = normCtbDestTc(curDir.destTc);
       if (!curDest) return matched;
 
-      const otherDests = [];
+      const others = [];
       for (let i = 0; i < route.directions.length; i++) {
         if (i === dirIdx) continue;
         const d = route.directions[i];
         if (d.dirId !== curDir.dirId) continue;
-        if (dirsShareTerminus(curDir, d)) continue; // Same physical terminus (e.g. 置富 vs 置富花園)
         const dn = normCtbDestTc(d.destTc);
-        if (dn && dn !== curDest && !otherDests.includes(dn)) otherDests.push(dn);
+        if (!dn || dn === curDest) continue;
+        // Skip only when same physical terminus AND purely an alias spelling (e.g. 置富 vs 置富花園),
+        // NOT when one has a distinct slash destination (e.g. 22S 啟德醫院/郵輪碼頭 vs 啟德醫院)
+        const isAlias = dirsShareTerminus(curDir, d) && !/[\/／]/.test(`${curDir.destTc || ''} ${d.destTc || ''}`) && (curDest.includes(dn) || dn.includes(curDest));
+        if (isAlias) continue;
+        if (!others.some(o => o.norm === dn && o.raw === d.destTc)) {
+          others.push({ norm: dn, raw: d.destTc || '' });
+        }
       }
-      if (otherDests.length === 0) return matched;
+      if (others.length === 0) return matched;
 
       return matched.filter(it => {
         const ed = normCtbDestTc(it.dest_tc);
         if (!ed) return true;
-        const curScore = destMatchScore(ed, curDest);
+        const curScore = destMatchScore(ed, curDest, curDir.destTc);
         let bestOther = 0;
-        for (const od of otherDests) {
-          const sc = destMatchScore(ed, od);
+        for (const o of others) {
+          const sc = destMatchScore(ed, o.norm, o.raw);
           if (sc > bestOther) bestOther = sc;
         }
         return curScore >= bestOther;
       });
+    }
+
+    /**
+     * 9B. SCHEDULE & VARIANT-AWARE ETA ENGINE
+     * Keeps regular and special variants strictly separated when a special variant is out of service,
+     * shows which sibling service is currently operating, and tags overlapping special buses on Main Route.
+     */
+    function getDirDisplayLabel(dir) {
+      if (!dir) return '';
+      if (!dir.isVariant) return t('variant_main');
+      return locText(dir.variantLabelTc, dir.variantLabelEn) || `${t('variant_generic')} ${dir.serviceType}`;
+    }
+
+    function dirHasSchedule(dir) {
+      const sc = dir && dir.schedule;
+      if (!sc) return false;
+      return (Array.isArray(sc.wk) && sc.wk.length > 0) ||
+             (Array.isArray(sc.sat) && sc.sat.length > 0) ||
+             (Array.isArray(sc.sun) && sc.sun.length > 0);
+    }
+
+    function getHkDayTabForDate(date = new Date()) {
+      const hk = getHkTimeParts(date);
+      const holidays = (state.meta && Array.isArray(state.meta.holidays)) ? state.meta.holidays : [];
+      if (hk.wd === 0 || holidays.includes(hk.ymd)) return 'sun';
+      if (hk.wd === 6) return 'sat';
+      return 'wk';
+    }
+
+    function getDirScheduleRows(dir, dayTab) {
+      const sc = dir && dir.schedule;
+      return (sc && Array.isArray(sc[dayTab])) ? sc[dayTab] : [];
+    }
+
+    function checkTimeInSchedRows(rows, targetMins, offsetMins, earlyTol, lateTol) {
+      for (const [st, et] of rows) {
+        const sM = hhmmToMins(st);
+        const eM = hhmmToMins(et);
+        if (sM < 0 || eM < 0) continue;
+        if (targetMins >= (sM + offsetMins - earlyTol) && targetMins <= (eM + offsetMins + lateTol)) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    // Returns 'yes' | 'no' | 'unknown' for whether `dir` could plausibly pass `stop` at `targetDate`
+    function isDirScheduledAtStopForTime(dir, stop, targetDate) {
+      if (!dirHasSchedule(dir) || !targetDate) return 'unknown';
+      const offset = Number(stop && stop.offsetMins) || 0;
+      const earlyTol = Math.min(20, 6 + Math.round(offset * 0.22));
+      const lateTol = Math.min(35, 12 + Math.round(offset * 0.30));
+      const hk = getHkTimeParts(targetDate);
+      const todayTab = getHkDayTabForDate(targetDate);
+      if (checkTimeInSchedRows(getDirScheduleRows(dir, todayTab), hk.minsOfDay, offset, earlyTol, lateTol)) {
+        return 'yes';
+      }
+      // Handle post-midnight trips (>= 24:00) from yesterday's service day
+      if (hk.minsOfDay < 360) {
+        const yestDate = new Date(targetDate.getTime() - 86400000);
+        const yestTab = getHkDayTabForDate(yestDate);
+        if (checkTimeInSchedRows(getDirScheduleRows(dir, yestTab), hk.minsOfDay + 1440, offset, earlyTol, lateTol)) {
+          return 'yes';
+        }
+      }
+      return 'no';
+    }
+
+    // Returns true | false | null (unknown) for whether `dir` is currently operating (or starting within ~30 min)
+    function isDirOperatingNow(dir, nowDate = new Date(), stop = null) {
+      if (!dirHasSchedule(dir)) return null;
+      const hk = getHkTimeParts(nowDate);
+      const todayTab = getHkDayTabForDate(nowDate);
+      const offset = stop ? (Number(stop.offsetMins) || 0) : 0;
+      const earlyTol = stop ? 35 : 25;
+      const lateTol = stop
+        ? Math.min(35, 12 + Math.round(offset * 0.30))
+        : Math.max(25, (Number(dir.journeyMins) || 35) + 15);
+      if (checkTimeInSchedRows(getDirScheduleRows(dir, todayTab), hk.minsOfDay, offset, earlyTol, lateTol)) {
+        return true;
+      }
+      if (hk.minsOfDay < 360) {
+        const yestDate = new Date(nowDate.getTime() - 86400000);
+        const yestTab = getHkDayTabForDate(yestDate);
+        if (checkTimeInSchedRows(getDirScheduleRows(dir, yestTab), hk.minsOfDay + 1440, offset, earlyTol, lateTol)) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    function getDirServiceHoursHint(dir, nowDate = new Date()) {
+      if (!dirHasSchedule(dir)) return '';
+      const todayTab = getHkDayTabForDate(nowDate);
+      const order = [todayTab, 'wk', 'sat', 'sun'].filter((v, idx, arr) => arr.indexOf(v) === idx);
+      for (const tab of order) {
+        const rows = getDirScheduleRows(dir, tab);
+        if (rows.length > 0) {
+          const dayLbl = t('variant_day_' + tab);
+          const first = rows[0][0];
+          const last = rows[rows.length - 1][1];
+          const span = first === last ? first : `${first}–${last}`;
+          return `${dayLbl} ${span}`;
+        }
+      }
+      return '';
+    }
+
+    function findMatchingStopInDir(targetDir, refStop) {
+      if (!targetDir || !Array.isArray(targetDir.stops) || !refStop) return null;
+      return targetDir.stops.find(s =>
+        s.id === refStop.id ||
+        (refStop.kmbId && s.kmbId === refStop.kmbId) ||
+        (refStop.ctbId && s.ctbId === refStop.ctbId)
+      ) || null;
+    }
+
+    function getSameDirSiblings(route, dirIdx) {
+      if (!route || !Array.isArray(route.directions) || !route.directions[dirIdx]) return [];
+      const curDirId = route.directions[dirIdx].dirId;
+      const out = [];
+      for (let i = 0; i < route.directions.length; i++) {
+        if (i !== dirIdx && route.directions[i].dirId === curDirId) {
+          out.push({ d: route.directions[i], i });
+        }
+      }
+      return out;
+    }
+
+    function isCtbDestCompatibleWithDir(dep, targetDir) {
+      if (!dep || dep.co !== 'CTB' || !dep.destTc || !targetDir || !targetDir.destTc) return true;
+      const ed = normCtbDestTc(dep.destTc);
+      const td = normCtbDestTc(targetDir.destTc);
+      if (!ed || !td) return true;
+      return destMatchScore(ed, td, targetDir.destTc) > 0;
+    }
+
+    function resolveVariantAwareEtas(route, dirIdx, stop, rawEtas, nowDate = new Date()) {
+      const etas = Array.isArray(rawEtas) ? rawEtas : [];
+      if (!route || !Array.isArray(route.directions) || !route.directions[dirIdx] || !stop) {
+        return { etas, curOperating: null, activeSiblings: [], hasTaggedSpecial: false, serviceHoursHint: '' };
+      }
+      const curDir = route.directions[dirIdx];
+      const siblings = getSameDirSiblings(route, dirIdx);
+      if (siblings.length === 0) {
+        return { etas, curOperating: null, activeSiblings: [], hasTaggedSpecial: false, serviceHoursHint: '' };
+      }
+
+      const curOperating = isDirOperatingNow(curDir, nowDate, stop);
+      const serviceHoursHint = getDirServiceHoursHint(curDir, nowDate);
+      const activeSiblings = siblings
+        .map(s => {
+          const matchStop = findMatchingStopInDir(s.d, stop);
+          const opNow = isDirOperatingNow(s.d, nowDate, matchStop || null);
+          return {
+            i: s.i,
+            d: s.d,
+            label: getDirDisplayLabel(s.d),
+            isVariant: !!s.d.isVariant,
+            matchStop,
+            servesStop: !!matchStop,
+            operatingNow: opNow === true
+          };
+        })
+        .filter(s => s.operatingNow);
+
+      // Branch A: Viewing a SPECIAL variant -> strictly isolate its own schedule window (no bleeding from Main!)
+      if (curDir.isVariant) {
+        const filtered = etas.filter(dep => {
+          if (!dep) return false;
+          if (!dep.arrivalDate) return curOperating !== false;
+          const st = isDirScheduledAtStopForTime(curDir, stop, dep.arrivalDate);
+          return st !== 'no';
+        });
+        return { etas: filtered, curOperating, activeSiblings, hasTaggedSpecial: false, serviceHoursHint };
+      }
+
+      // Branch B: Viewing MAIN route -> keep normal ETAs, and during special-only windows at overlapping stops,
+      // show the bus ETA with the active special service badge on the right of Live/Scheduled tag.
+      const specialSiblings = siblings.filter(s => s.d.isVariant);
+      const resolved = [];
+      let hasTaggedSpecial = false;
+
+      for (const dep of etas) {
+        if (!dep) continue;
+        if (!dep.arrivalDate) {
+          if (curOperating !== false || activeSiblings.length === 0) resolved.push(dep);
+          continue;
+        }
+        // Already explicitly fetched & tagged from a special sibling in fetchActiveStopLiveEta
+        if (dep._variantTag) {
+          hasTaggedSpecial = true;
+          resolved.push(dep);
+          continue;
+        }
+        const stMain = isDirScheduledAtStopForTime(curDir, stop, dep.arrivalDate);
+        if (stMain !== 'no') {
+          resolved.push(dep);
+          continue;
+        }
+        // Main is NOT scheduled at dep.arrivalDate -> check which special sibling(s) serving this stop ARE!
+        const matchingSpecs = [];
+        for (const s of specialSiblings) {
+          const mSt = findMatchingStopInDir(s.d, stop);
+          if (!mSt) continue;
+          if (!isCtbDestCompatibleWithDir(dep, s.d)) continue;
+          if (isDirScheduledAtStopForTime(s.d, mSt, dep.arrivalDate) === 'yes') {
+            matchingSpecs.push({ i: s.i, label: getDirDisplayLabel(s.d) });
+          }
+        }
+        if (matchingSpecs.length > 0) {
+          const tag = matchingSpecs.length === 1
+            ? matchingSpecs[0].label
+            : `${matchingSpecs[0].label} ${t('variant_etc')}`;
+          hasTaggedSpecial = true;
+          resolved.push({ ...dep, _variantTag: tag, _variantDirIdx: matchingSpecs[0].i });
+        }
+        // Else: neither main nor any special sibling serving this stop runs at this time -> drop phantom ETA
+      }
+
+      return { etas: resolved, curOperating, activeSiblings, hasTaggedSpecial, serviceHoursHint };
     }
 
     /**
@@ -3097,9 +3360,12 @@
             <p class="text-xs text-slate-500 dark:text-slate-400 px-6">${escapeHtml(t('tt_no_sched_hint'))}</p>
           </div>`;
       } else {
+        const yestTab = getHkDayTabForDate(new Date(Date.now() - 86400000));
         bodyHtml = rows.map(([st, et, hw]) => {
           const sM = hhmmToMins(st), eM = hhmmToMins(et);
-          const isNow = (dayTab === todayTab) && sM >= 0 && eM >= 0 && hk.minsOfDay >= sM && hk.minsOfDay <= eM;
+          const isNowToday = (dayTab === todayTab) && sM >= 0 && eM >= 0 && hk.minsOfDay >= sM && hk.minsOfDay <= eM;
+          const isNowAfterMid = (dayTab === yestTab) && hk.minsOfDay < 360 && sM >= 0 && eM >= 1440 && (hk.minsOfDay + 1440) >= sM && (hk.minsOfDay + 1440) <= eM;
+          const isNow = isNowToday || isNowAfterMid;
           const timeText = (hw === 0 || st === et) ? st : `${st} – ${et}`;
           const freqText = hw > 0 ? t('tt_headway_every').replace('{m}', hw) : t('tt_fixed_dep');
           return `
@@ -3634,18 +3900,72 @@
     async function fetchActiveStopLiveEta(force = false) {
       if (!state.activeRouteId) return;
       const route = getRouteById(state.activeRouteId);
-      const dir = route && (route.directions[state.directionIdx] || route.directions[0]);
+      const dirIdx = state.directionIdx;
+      const dir = route && (route.directions[dirIdx] || route.directions[0]);
       const { stop } = getSelectedStopEntry(dir);
       if (!route || !dir || !stop) return;
 
-      await fetchStopLiveEta({
-        routeId: route.id, dirIdx: state.directionIdx, stopId: stop.id,
+      const mainEntry = await fetchStopLiveEta({
+        routeId: route.id, dirIdx, stopId: stop.id,
         routeNum: route.number, op: route.op, ops: route.ops,
         serviceType: dir.serviceType || '1',
         kmbId: stop.kmbId, kmbDir: dir.kmbDir, kmbSeq: stop.kmbSeq,
         ctbId: stop.ctbId, ctbDir: stop.ctbDir || dir.ctbDir, ctbSeq: stop.ctbSeq,
         force
       });
+
+      // When viewing Main Route outside main's own operating hours, if main's API returned no timed ETAs,
+      // check active special sibling(s) that also serve this stop and surface their arrivals with a service tag.
+      if (!dir.isVariant && isDirOperatingNow(dir, new Date(), stop) === false) {
+        const hasTimed = mainEntry && Array.isArray(mainEntry.etas) && mainEntry.etas.some(e => e && e.arrivalDate);
+        if (!hasTimed) {
+          const nowDate = new Date();
+          const activeSpecs = getSameDirSiblings(route, dirIdx)
+            .filter(s => s.d.isVariant)
+            .map(s => ({ ...s, matchStop: findMatchingStopInDir(s.d, stop) }))
+            .filter(s => s.matchStop && isDirOperatingNow(s.d, nowDate, s.matchStop) === true);
+
+          if (activeSpecs.length > 0) {
+            const specResults = await Promise.allSettled(activeSpecs.slice(0, 3).map(async s => {
+              const ms = s.matchStop;
+              const ent = await fetchStopLiveEta({
+                routeId: route.id, dirIdx: s.i, stopId: ms.id,
+                routeNum: route.number, op: route.op, ops: route.ops,
+                serviceType: s.d.serviceType || '1',
+                kmbId: ms.kmbId, kmbDir: s.d.kmbDir, kmbSeq: ms.kmbSeq,
+                ctbId: ms.ctbId, ctbDir: ms.ctbDir || s.d.ctbDir, ctbSeq: ms.ctbSeq,
+                force
+              });
+              const lbl = getDirDisplayLabel(s.d);
+              return (ent && Array.isArray(ent.etas) ? ent.etas : [])
+                .filter(e => e && e.arrivalDate && isDirScheduledAtStopForTime(s.d, ms, e.arrivalDate) !== 'no')
+                .map(e => ({ ...e, _variantTag: lbl, _variantDirIdx: s.i }));
+            }));
+
+            const mergedTimed = [];
+            const seenTs = new Set();
+            for (const r of specResults) {
+              if (r.status !== 'fulfilled') continue;
+              for (const dep of r.value) {
+                const k = `${dep.co}|${Math.round(dep.arrivalDate.getTime() / 60000)}`;
+                if (seenTs.has(k)) continue;
+                seenTs.add(k);
+                mergedTimed.push(dep);
+              }
+            }
+            if (mergedTimed.length > 0) {
+              mergedTimed.sort((a, b) => a.arrivalDate - b.arrivalDate);
+              const mainKey = makeEtaCacheKey(route.id, dirIdx, stop.id, getStopSeq(stop));
+              state.stopEtaCache[mainKey] = {
+                fetchedAt: Date.now(),
+                loading: false,
+                error: false,
+                etas: mergedTimed.slice(0, 6)
+              };
+            }
+          }
+        }
+      }
 
       if (state.activeRouteId === route.id) {
         updateActiveStopEtaInDom();
@@ -4612,7 +4932,8 @@
       const bStop = stops[bIdx], aStop = stops[aIdx];
       const stopsBetween = aIdx - bIdx;
       const etaEntry = getLiveEtaEntry(route.id, state.directionIdx, bStop.id, getStopSeq(bStop));
-      const deps = (etaEntry ? etaEntry.etas : []).filter(d => d.arrivalDate);
+      const resolvedEtas = resolveVariantAwareEtas(route, state.directionIdx, bStop, etaEntry ? etaEntry.etas : []).etas;
+      const deps = resolvedEtas.filter(d => d.arrivalDate);
       const safeIdx = deps.length > 0 ? Math.min(state.selectedJourneyDepIdx, deps.length - 1) : -1;
       const activeDep = safeIdx >= 0 ? deps[safeIdx] : null;
       const depMins = activeDep ? recomputeEtaMins(activeDep) : null;
@@ -4718,15 +5039,18 @@
       let variantSwitcherHtml = '';
       const sameDirEntries = route.directions.map((d, i) => ({ d, i })).filter(x => x.d.dirId === dir.dirId);
       if (sameDirEntries.length > 1) {
+        const nowForPills = new Date();
         const pills = sameDirEntries.map(({ d, i }) => {
           const active = i === state.directionIdx;
-          const lbl = d.isVariant
-            ? locText(d.variantLabelTc, d.variantLabelEn) || `${t('variant_generic')} ${d.serviceType}`
-            : t('variant_main');
+          const lbl = getDirDisplayLabel(d);
+          const opStatus = isDirOperatingNow(d, nowForPills, null);
+          const isRunning = opStatus === true;
+          const isOff = opStatus === false;
           return `
             <button type="button" onclick="selectDirectionVariant(${i})"
-                    class="shrink-0 px-2.5 py-1 rounded-full text-[11px] font-bold border transition active:scale-95 ${active ? 'accent-bg border-transparent shadow-sm' : 'theme-muted text-slate-700 dark:text-slate-200'}">
-              ${escapeHtml(lbl)}
+                    class="shrink-0 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-bold border transition active:scale-95 ${active ? 'accent-bg border-transparent shadow-sm' : `theme-muted text-slate-700 dark:text-slate-200 ${isOff ? 'opacity-65' : ''}`}">
+              ${isRunning ? `<span class="w-1.5 h-1.5 rounded-full shrink-0 ${active ? 'bg-white' : 'bg-emerald-500'}"></span>` : ''}
+              <span>${escapeHtml(lbl)}</span>
             </button>`;
         }).join('');
         variantSwitcherHtml = `<div data-region-bar class="flex items-center gap-1.5 overflow-x-auto no-scrollbar pt-0.5">${pills}</div>`;
@@ -4874,8 +5198,23 @@
         </div>`;
     }
 
+    function renderActiveSiblingPillsHtml(activeSiblings, showSkipHint = false) {
+      if (!Array.isArray(activeSiblings) || activeSiblings.length === 0) return '';
+      return activeSiblings.map(s => {
+        const skipTxt = (showSkipHint && !s.servesStop) ? ` (${t('variant_skips_stop')})` : '';
+        return `
+          <button type="button" onclick="event.stopPropagation(); selectDirectionVariant(${s.i})"
+                  class="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30 text-[10px] font-extrabold active:scale-95 transition max-w-full">
+            <span class="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0"></span>
+            <span class="truncate">${escapeHtml(s.label)}${escapeHtml(skipTxt)}</span>
+            <span class="opacity-70 shrink-0">→</span>
+          </button>`;
+      }).join('');
+    }
+
     function renderActiveStopEtaBlockHtml(route, dirIdx, stop) {
       const isJoint = route.op === 'JOINT';
+      const curDir = route.directions && route.directions[dirIdx];
       const etaEntry = getLiveEtaEntry(route.id, dirIdx, stop.id, getStopSeq(stop));
 
       if (!etaEntry || (etaEntry.loading && etaEntry.etas.length === 0)) {
@@ -4885,31 +5224,72 @@
             <span>${escapeHtml(t('eta_loading'))}</span>
           </div>`;
       }
-      if (etaEntry.etas.length === 0) {
+
+      const resolved = resolveVariantAwareEtas(route, dirIdx, stop, etaEntry.etas);
+
+      if (resolved.etas.length === 0) {
+        if (etaEntry.error) {
+          return `
+            <div class="mt-2.5 py-2 px-3 rounded-xl theme-muted border text-xs font-bold text-slate-500 dark:text-slate-400">
+              ${escapeHtml(t('eta_error'))}
+            </div>`;
+        }
+        const isOut = resolved.curOperating === false;
+        const headline = isOut
+          ? (curDir && curDir.isVariant ? t('variant_out_of_service') : t('variant_main_out_of_service'))
+          : t('eta_none');
+        const hoursHtml = (isOut && resolved.serviceHoursHint)
+          ? `<div class="text-[11px] font-medium text-slate-500 dark:text-slate-400 mt-0.5">${escapeHtml(t('variant_service_hours'))}：${escapeHtml(resolved.serviceHoursHint)}</div>`
+          : '';
+        const runningHtml = resolved.activeSiblings.length > 0
+          ? `<div class="mt-2 pt-2 border-t theme-border flex flex-wrap items-center gap-1.5">
+               <span class="text-[10px] font-extrabold text-slate-500 dark:text-slate-400 shrink-0">${escapeHtml(t('variant_now_running'))}：</span>
+               ${renderActiveSiblingPillsHtml(resolved.activeSiblings, true)}
+             </div>`
+          : '';
         return `
-          <div class="mt-2.5 py-2 px-3 rounded-xl theme-muted border text-xs font-bold text-slate-500 dark:text-slate-400">
-            ${escapeHtml(etaEntry.error ? t('eta_error') : t('eta_none'))}
+          <div class="mt-2.5 py-2.5 px-3 rounded-xl theme-muted border">
+            <div class="text-xs font-bold text-slate-600 dark:text-slate-300">${escapeHtml(headline)}</div>
+            ${hoursHtml}
+            ${runningHtml}
           </div>`;
       }
-      const top3 = etaEntry.etas.slice(0, 3);
+
+      const top3 = resolved.etas.slice(0, 3);
       const rows = top3.map((dep, i) => {
         const rmk = locText(dep.rmkTc, dep.rmkEn);
         const showRmk = rmk && !/^原定班次$|^scheduled bus$/i.test(rmk);
+        const variantTagHtml = dep._variantTag
+          ? `<button type="button" onclick="event.stopPropagation(); selectDirectionVariant(${dep._variantDirIdx})"
+                     class="inline-flex items-center px-2 py-0.5 rounded-md bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/25 text-[10px] font-extrabold max-w-[165px] truncate active:scale-95 transition">${escapeHtml(dep._variantTag)}</button>`
+          : '';
         return `
           <div class="flex items-center justify-between py-1.5 ${i > 0 ? 'border-t theme-border' : ''}">
-            <div class="flex items-center gap-1.5 min-w-0 flex-1">
+            <div class="flex items-center gap-1.5 min-w-0 flex-1 flex-wrap">
               ${isJoint ? renderMiniOpCapsuleHtml(dep.co) : ''}
               ${dep.arrivalDate
                 ? (dep.isLive
                   ? `<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[10px] font-extrabold shrink-0"><span class="live-dot w-1.5 h-1.5 rounded-full bg-emerald-500"></span>${escapeHtml(t('live_badge'))}</span>`
                   : `<span class="px-2 py-0.5 rounded-md theme-muted text-slate-500 dark:text-slate-400 text-[10px] font-bold shrink-0">${escapeHtml(t('sched_badge'))}</span>`)
                 : ''}
+              ${variantTagHtml}
               ${showRmk ? `<span class="text-[11px] font-semibold text-amber-600 dark:text-amber-400 truncate">${escapeHtml(rmk)}</span>` : ''}
             </div>
             <div class="shrink-0 pl-2">${renderEtaDisplayHtml(dep)}</div>
           </div>`;
       }).join('');
-      return `<div class="mt-2.5 pt-2 border-t theme-border space-y-0.5">${rows}</div>`;
+
+      const crossPrefix = resolved.curOperating === false
+        ? `${t('variant_main_out_of_service')} · ${t('variant_now_running')}：`
+        : `${t('variant_now_running')}：`;
+      const crossNoticeHtml = (curDir && !curDir.isVariant && (resolved.curOperating === false || resolved.hasTaggedSpecial) && resolved.activeSiblings.length > 0)
+        ? `<div class="mb-1.5 py-1.5 px-2.5 rounded-xl bg-amber-500/10 border border-amber-500/25 flex flex-wrap items-center gap-1.5">
+             <span class="text-[10px] font-extrabold text-amber-700 dark:text-amber-300 shrink-0">${escapeHtml(crossPrefix)}</span>
+             ${renderActiveSiblingPillsHtml(resolved.activeSiblings, false)}
+           </div>`
+        : '';
+
+      return `<div class="mt-2.5 pt-2 border-t theme-border space-y-0.5">${crossNoticeHtml}${rows}</div>`;
     }
 
     function updateActiveStopEtaInDom() {

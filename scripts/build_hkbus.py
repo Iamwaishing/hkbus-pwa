@@ -73,9 +73,9 @@ CSDI_WFS_BASE = (
     "&outputFormat=geojson"
 )
 
-# Known LWB prefixes as secondary fallback when TD XML doesn't match a new route
+# Known LWB prefixes as secondary fallback ONLY when TD XML doesn't list the route
 LWB_ROUTE_RE = re.compile(
-    r"^(A3\d|A4\d|E3\d|E4\d|N3\d|N4\d|NA3\d|NA4\d|R3\d|R4\d|S1|S64|S65|X3\d|X4\d)[A-Z]?$"
+    r"^(?:(?:A3\d|A4\d|E3\d|E4\d|N30|N31|N42|NA3\d|NA4\d|R3\d|R4\d|S1|S64|S65|X33|X36|X40|X43|X47)[A-Z]?|N64)$"
 )
 
 # Thread-local HTTPSConnection for fast keep-alive CTB scraping
@@ -741,6 +741,9 @@ def classify_kmb_or_lwb(rnum, td_recs):
     for rec in td_recs:
         if "LWB" in rec["company"]:
             return "LWB"
+    for rec in td_recs:
+        if "KMB" in rec["company"]:
+            return "KMB"
     if LWB_ROUTE_RE.match(rnum):
         return "LWB"
     return "KMB"
@@ -993,12 +996,14 @@ def match_td_rseq(
     csdi_by_rnum,
     schedules_by_rseq=None,
     is_variant=False,
+    claimed_td_rseqs=None,
 ):
     """
     Match a direction's stops to the best TD (route_id, route_seq) for fares, schedules,
     journey time, and CSDI road waypoints.
-    Supports both exact endpoint matching and monotonic subsequence coverage (for CTB
-    circular routes split into outbound/inbound halves and CTB multi-variant stop lists).
+    Supports exact endpoint + full-stop coverage matching (for variants sharing termini
+    with main routes like R8/203C/259X/X42C) and monotonic subsequence coverage (for
+    CTB circular half-loops and terminus-extended routes like KMB 49 / CTB N20).
     """
     if not stops:
         return None, None, None, None
@@ -1010,6 +1015,8 @@ def match_td_rseq(
 
     candidates = td_routes_by_num.get(rnum, [])
     has_co_match = any(any(op in rec["company"] for op in op_tags) for rec in candidates)
+    claimed = claimed_td_rseqs or set()
+    multi_cand = len(candidates) > 1 or is_variant
 
     best_td = None
     best_rseq = None
@@ -1026,16 +1033,25 @@ def match_td_rseq(
         if not is_variant and rec.get("specialType", "0") != "0":
             spec_penalty = 160.0
         elif is_variant and rec.get("specialType", "0") == "0":
-            spec_penalty = 40.0
+            spec_penalty = 60.0
 
         for rseq in (1, 2):
             sched_days = len((schedules_by_rseq or {}).get((rid, rseq)) or {})
-            sched_bonus = (-45.0 * sched_days) if not is_variant else (-20.0 * sched_days)
+            # For variants, don't let main's 3-day schedule outweigh a closer stop match on a 1-day special TD record
+            sched_bonus = (-45.0 * sched_days) if not is_variant else (-10.0 if sched_days > 0 else 40.0)
+            claimed_penalty = 420.0 if (is_variant and (rid, rseq) in claimed) else 0.0
             g_stops = rseq_stops.get((rid, rseq))
             if g_stops and len(g_stops) >= 2:
                 g0 = (g_stops[0][1], g_stops[0][2])
                 g1 = (g_stops[-1][1], g_stops[-1][2])
                 gm = (g_stops[len(g_stops) // 2][1], g_stops[len(g_stops) // 2][2])
+                cov_pen = 0.0
+                if multi_cand:
+                    g_coords = [(g[1], g[2]) for g in g_stops]
+                    c1, _ = _monotonic_coord_coverage(s_coords, g_coords, 230.0)
+                    c2, _ = _monotonic_coord_coverage(g_coords, s_coords, 230.0)
+                    # Penalize unmatched stops in either direction (critical for R8/203C/X42C same-termini variants!)
+                    cov_pen = (2.0 - c1 - c2) * 900.0
                 score = (
                     haversine_m(s0[0], s0[1], g0[0], g0[1])
                     + haversine_m(s1[0], s1[1], g1[0], g1[1])
@@ -1043,7 +1059,9 @@ def match_td_rseq(
                     + co_penalty
                     + spec_penalty
                     + sched_bonus
-                    + abs(len(stops) - len(g_stops)) * 22.0
+                    + claimed_penalty
+                    + cov_pen
+                    + abs(len(stops) - len(g_stops)) * 28.0
                 )
                 if score < best_score:
                     best_score = score
@@ -1058,6 +1076,7 @@ def match_td_rseq(
                         + co_penalty
                         + spec_penalty
                         + sched_bonus
+                        + claimed_penalty
                     )
                     if score < best_score:
                         best_score = score
@@ -1070,8 +1089,9 @@ def match_td_rseq(
 
     # Fallback / upgrade via monotonic stop subsequence coverage:
     # Handles (a) CTB circular routes split into O/I halves vs TD single circular rseq=1,
-    # and (b) CTB flat multi-variant stop lists where endpoints or midpoint shifted,
-    # and (c) pure-CTB regular directions that accidentally matched a specialType!=0 short trip.
+    # (b) CTB flat multi-variant stop lists where endpoints or midpoint shifted,
+    # (c) pure-CTB regular directions that accidentally matched a specialType!=0 short trip,
+    # (d) recently extended routes whose one terminus shifted >2km vs TD (e.g. KMB 49, CTB N20).
     is_pure_ctb = (op_tags == ["CTB"])
     need_subseq = (best_td is None) or (
         is_pure_ctb and not is_variant and best_td.get("specialType", "0") != "0"
@@ -1095,20 +1115,22 @@ def match_td_rseq(
                 cov_s_in_g, avg_d1 = _monotonic_coord_coverage(s_coords, g_coords, 230.0)
                 cov_g_in_s, avg_d2 = _monotonic_coord_coverage(g_coords, s_coords, 230.0)
                 max_cov = max(cov_s_in_g, cov_g_in_s)
-                if max_cov < 0.65:
+                d0 = haversine_m(s0[0], s0[1], g_coords[0][0], g_coords[0][1])
+                d1 = haversine_m(s1[0], s1[1], g_coords[-1][0], g_coords[-1][1])
+                min_cov_req = 0.55 if (min(d0, d1) < 350.0 and not is_variant) else 0.65
+                if max_cov < min_cov_req:
                     continue
                 sched_days = len((schedules_by_rseq or {}).get((rid, rseq)) or {})
                 avg_d = avg_d1 if cov_s_in_g >= cov_g_in_s else avg_d2
-                # Bonus if either origin or destination matches TD terminus closely
-                d0 = haversine_m(s0[0], s0[1], g_coords[0][0], g_coords[0][1])
-                d1 = haversine_m(s1[0], s1[1], g_coords[-1][0], g_coords[-1][1])
                 end_bonus = (0.12 if d0 < 300.0 else 0.0) + (0.12 if d1 < 300.0 else 0.0)
+                claimed_pen = -30.0 if (is_variant and (rid, rseq) in claimed) else 0.0
                 sc = (
                     max_cov * 100.0
                     + (cov_s_in_g + cov_g_in_s) * 15.0
                     + (22.0 if (not is_variant and is_reg) else 0.0)
-                    + (sched_days * 6.0)
+                    + (sched_days * (6.0 if not is_variant else 1.5))
                     + end_bonus * 25.0
+                    + claimed_pen
                     - (avg_d / 50.0)
                 )
                 if sc > sub_best_score:
@@ -1145,6 +1167,7 @@ def slice_csdi_path_to_stops(path, stops):
     Trim a CSDI road polyline to the sub-segment matching stops[0]..stops[-1].
     Fixes split CTB circular half-loops (which inherit the full round-trip CSDI loop)
     and short-working variants (which inherit the full main-route CSDI polyline).
+    Samples multiple stops along the route so circular turnarounds are never cut off.
     """
     if not path or len(path) < 4 or not stops or len(stops) < 2:
         return path
@@ -1180,8 +1203,16 @@ def slice_csdi_path_to_stops(path, stops):
     if not start_cands or not end_cands:
         return path
 
-    mid_st = stops[len(stops) // 2]
-    sm = (mid_st["lat"], mid_st["lng"])
+    # Sample up to 6 interior stops across the whole direction (20%..88%)
+    m_cnt = len(stops)
+    sample_idxs = sorted({
+        max(1, min(m_cnt - 2, int(round(frac * (m_cnt - 1)))))
+        for frac in (0.20, 0.40, 0.55, 0.72, 0.85, 0.92)
+    }) if m_cnt >= 3 else []
+    sample_dists = [
+        [haversine_m(p[0], p[1], stops[idx]["lat"], stops[idx]["lng"]) for p in path]
+        for idx in sample_idxs
+    ]
 
     best_pair = None
     best_score = 1e18
@@ -1189,9 +1220,12 @@ def slice_csdi_path_to_stops(path, stops):
         for j in end_cands:
             if j <= i:
                 continue
-            # Also prefer slice that passes near the midpoint stop (guards double-passing loops)
-            mid_d = min(haversine_m(path[k][0], path[k][1], sm[0], sm[1]) for k in range(i, j + 1))
-            sc = d_start[i] + d_end[j] + 0.35 * mid_d
+            if sample_dists:
+                mins = [min(sd[i : j + 1]) for sd in sample_dists]
+                interior_pen = 0.55 * (sum(mins) / len(mins)) + 0.45 * max(mins)
+            else:
+                interior_pen = 0.0
+            sc = d_start[i] + d_end[j] + interior_pen
             if sc < best_score:
                 best_score = sc
                 best_pair = (i, j)
@@ -1254,6 +1288,25 @@ def enrich_stops_fares_and_offsets(stops, td_rec, rseq, fares_by_rseq, gtfs_seq_
                 st["fare"] = last_f if last_f > 0 else None
             else:
                 last_f = st["fare"]
+
+        # Guard against corrupted TD GTFS origin fares (e.g. KMB 61X stops 1..3 listed as $5.1
+        # two-way short fare while stop 4 jumps up to fullFare $15.8)
+        if dir_full_fare > 0 and len(stops) >= 4:
+            s0_f = stops[0].get("fare") or 0.0
+            if 0 < s0_f < dir_full_fare - 0.1:
+                jump_idx = None
+                for idx in range(1, max(2, len(stops) // 2)):
+                    sf = stops[idx].get("fare") or 0.0
+                    if sf >= dir_full_fare - 0.05:
+                        jump_idx = idx
+                        break
+                if jump_idx is not None:
+                    for idx in range(jump_idx):
+                        old_f = stops[idx].get("fare") or 0.0
+                        if 0 < old_f < dir_full_fare - 0.1:
+                            stops[idx]["fare"] = dir_full_fare
+                            stops[idx]["twoWay"] = True
+                            stops[idx]["minFare"] = old_f
 
         if dir_full_fare <= 0 and stops[0].get("fare"):
             dir_full_fare = stops[0]["fare"]
@@ -1510,14 +1563,19 @@ def split_ctb_direction_with_td(ce, dir_id, rnum, td_recs, rseq_stops, schedules
             else:
                 o_tc = d_raw_tc
                 o_en = d_raw_en
-                # Check if TD note specifies a special inbound terminus (e.g. 以將軍澳工業邨為終點)
+                # Check if TD note specifies a special inbound terminus (e.g. 以將軍澳工業邨為終點 or 經華富往海洋公園)
                 m_term_tc = TERM_NOTE_TC_RE.search(note_tc) if note_tc else None
                 m_term_en = TERM_NOTE_EN_RE.search(note_en) if note_en else None
+                m_to_tc = re.search(r"往([^,，、\s\(\)（）]+)$", note_tc) if (not m_term_tc and note_tc) else None
                 if m_term_tc:
                     d_tc = m_term_tc.group(1).strip()
                     d_en = m_term_en.group(1).strip() if m_term_en else last_st["nameEn"]
                     note_tc = ""
                     note_en = ""
+                elif m_to_tc and stop_name_similar(m_to_tc.group(1).strip(), last_st["nameTc"]):
+                    d_tc = m_to_tc.group(1).strip()
+                    m_to_en = re.search(r"\bto\s+([^,)]+)$", note_en, re.I) if note_en else None
+                    d_en = m_to_en.group(1).strip() if m_to_en else last_st["nameEn"]
                 else:
                     d_tc = _pick_slash_side(o_raw_tc, last_st["nameTc"])
                     d_en = _pick_slash_side(o_raw_en, last_st["nameEn"])
@@ -1939,6 +1997,8 @@ def main():
         route_has_wp = False
         max_fare = 0.0
         main_td_id_by_dirid = {}
+        main_td_rseq_by_dirid = {}
+        claimed_td_rseqs = set()
         for d in ordered:
             pre_td = d.pop("_tdRec", None)
             pre_rseq = d.pop("_tdRseq", None)
@@ -1972,23 +2032,40 @@ def main():
                     csdi_by_rnum,
                     schedules_by_rseq=schedules_by_rseq,
                     is_variant=bool(d.get("isVariant")),
+                    claimed_td_rseqs=claimed_td_rseqs,
                 )
             dir_fare, jtime = enrich_stops_fares_and_offsets(d["stops"], td_rec, td_rseq, fares_by_rseq, g_stops)
             d["fare"] = dir_fare
             d["journeyMins"] = jtime
             if dir_fare > max_fare:
                 max_fare = dir_fare
-            sched = pre_sched if pre_sched else (schedules_by_rseq.get((td_rec["routeId"], td_rseq)) if (td_rec and td_rseq) else None)
+
+            same_as_main_td = (
+                bool(d.get("isVariant"))
+                and td_rec is not None
+                and (td_rec["routeId"], td_rseq) == main_td_rseq_by_dirid.get(d["dirId"])
+            )
+            if pre_sched:
+                sched = pre_sched
+            elif same_as_main_td:
+                # Never blindly copy main's full-day timetable onto a special variant when TD has no separate record for it
+                sched = None
+            else:
+                sched = schedules_by_rseq.get((td_rec["routeId"], td_rseq)) if (td_rec and td_rseq) else None
             d["schedule"] = sched or {}
+
             if path and len(path) >= 2:
                 d["path"] = slice_csdi_path_to_stops(path, d["stops"])
                 route_has_wp = True
             else:
                 d["path"] = []
 
+            if td_rec and td_rseq:
+                claimed_td_rseqs.add((td_rec["routeId"], td_rseq))
             if not d["isVariant"]:
                 if td_rec:
                     main_td_id_by_dirid[d["dirId"]] = td_rec["routeId"]
+                    main_td_rseq_by_dirid[d["dirId"]] = (td_rec["routeId"], td_rseq)
             else:
                 distinct_td = td_rec if (td_rec and td_rec["routeId"] != main_td_id_by_dirid.get(d["dirId"])) else None
                 lbl_tc, lbl_en = build_variant_label(d, main_by_dirid.get(d["dirId"]), d.get("serviceType", ""), td_rec=distinct_td)
@@ -1996,6 +2073,23 @@ def main():
                 d["variantLabelEn"] = lbl_en
             d.pop("_tdNoteTc", None)
             d.pop("_tdNoteEn", None)
+
+        # Inherit route fullFare if a direction had no TD match (e.g. one-way TD entry with reverse bound in KMB/CTB)
+        fallback_fare = max_fare
+        if fallback_fare <= 0:
+            for rec in td_routes_by_num.get(rnum, []):
+                if any(op in rec["company"] for op in ops_list) and rec.get("fullFare", 0) > 0:
+                    fallback_fare = round(rec["fullFare"], 1)
+                    break
+        if fallback_fare > 0:
+            if fallback_fare > max_fare:
+                max_fare = fallback_fare
+            for d in ordered:
+                if (d.get("fare") or 0) <= 0 and d["stops"]:
+                    d["fare"] = fallback_fare
+                    for idx, st in enumerate(d["stops"]):
+                        if st.get("fare") is None:
+                            st["fare"] = 0.0 if idx == len(d["stops"]) - 1 else fallback_fare
 
         disambiguate_variant_labels(ordered)
 
