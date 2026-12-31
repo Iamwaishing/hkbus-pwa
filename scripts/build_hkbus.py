@@ -1233,13 +1233,275 @@ def enrich_stops_fares_and_offsets(stops, td_rec, rseq, fares_by_rseq, gtfs_seq_
     return dir_full_fare, jtime
 
 
+TD_NOTE_TC_RE = re.compile(
+    r"[\(（]([^\)）]*(?:經|不經|不停|途經|繞經|班次|特別|晨早|深夜|短途|星期|假期|上課|加開|為終點|地面段|天橋)[^\)）]*)[\)）]\s*$"
+)
+TD_NOTE_EN_RE = re.compile(
+    r"\(([^)]*(?:via|omit|special|morning|night|short|sunday|holiday|school|express|terminating|flyover)[^)]*)\)\s*$",
+    re.I,
+)
+
+
+def _split_td_note(tc_str, en_str):
+    tc = str(tc_str or "").strip()
+    en = str(en_str or "").strip()
+    note_tc = ""
+    note_en = ""
+    m_tc = TD_NOTE_TC_RE.search(tc)
+    if m_tc:
+        note_tc = m_tc.group(1).strip()
+        tc = tc[: m_tc.start()].strip()
+    m_en = TD_NOTE_EN_RE.search(en)
+    if m_en:
+        note_en = m_en.group(1).strip()
+        en = en[: m_en.start()].strip()
+    return tc, en, note_tc, note_en
+
+
+def align_gtfs_to_ctb(g_stops, ctb_stops, max_dist_m=220.0):
+    """
+    Optimal monotonic DP alignment from TD GTFS stops [(gseq, lat, lng), ...]
+    into a flat CTB stop list. Returns ordered list of matched ctb_stops indices.
+    """
+    m = len(g_stops)
+    n = len(ctb_stops)
+    if m == 0 or n == 0:
+        return []
+
+    edges = []
+    for i in range(m):
+        _, glat, glng = g_stops[i]
+        row = []
+        for j in range(n):
+            d = haversine_m(glat, glng, ctb_stops[j]["lat"], ctb_stops[j]["lng"])
+            if d <= max_dist_m:
+                row.append((j, d))
+        edges.append(row)
+
+    dp_c = [[0] * (n + 1) for _ in range(m + 1)]
+    dp_n = [[0.0] * (n + 1) for _ in range(m + 1)]
+    ch = [[0] * (n + 1) for _ in range(m + 1)]
+
+    for i in range(1, m + 1):
+        emap = dict(edges[i - 1])
+        pc, pn = dp_c[i - 1], dp_n[i - 1]
+        cc, cn, cch = dp_c[i], dp_n[i], ch[i]
+        for j in range(1, n + 1):
+            bc, bn, bo = pc[j], pn[j], 0
+            if cc[j - 1] > bc or (cc[j - 1] == bc and cn[j - 1] > bn):
+                bc, bn, bo = cc[j - 1], cn[j - 1], 1
+            cost = emap.get(j - 1)
+            if cost is not None:
+                mc, mn = pc[j - 1] + 1, pn[j - 1] - cost
+                if mc > bc or (mc == bc and mn > bn):
+                    bc, bn, bo = mc, mn, 2
+            cc[j], cn[j], cch[j] = bc, bn, bo
+
+    idxs = []
+    i, j = m, n
+    while i > 0 and j > 0:
+        op = ch[i][j]
+        if op == 2:
+            idxs.append(j - 1)
+            i -= 1
+            j -= 1
+        elif op == 1:
+            j -= 1
+        else:
+            i -= 1
+    idxs.reverse()
+    return idxs
+
+
+def _merge_sched_dicts(base_sched, extra_sched):
+    out = {k: list(v) for k, v in (base_sched or {}).items()}
+    for k, v in (extra_sched or {}).items():
+        if k not in out or not out[k]:
+            out[k] = list(v)
+    return out
+
+
+def split_ctb_direction_with_td(ce, dir_id, rnum, td_recs, rseq_stops, schedules_by_rseq):
+    """
+    Split a flat Citybus (CTB) direction that merges regular + special variants into
+    clean separate directions using official TD ROUTE_BUS.xml + GTFS stop sequences.
+    Preserves exact CTB stop IDs & seqs for live ETA while giving each variant its own
+    clean stops, terminus, timetable, section fares, and CSDI polyline.
+    """
+    c_stops = ce["stops"]
+    default_dir = {
+        "dirId": dir_id,
+        "serviceType": "1",
+        "kmbDir": None,
+        "ctbDir": ce["bound"],
+        "origTc": ce["origTc"],
+        "origEn": ce["origEn"],
+        "destTc": ce["destTc"],
+        "destEn": ce["destEn"],
+        "stops": c_stops,
+    }
+    if len(c_stops) < 3:
+        return [default_dir]
+
+    ctb_tds = [rec for rec in td_recs if "CTB" in rec["company"]]
+    if not ctb_tds:
+        return [default_dir]
+
+    # Guard: detect if a TD circular route covers this CTB direction as a half-loop (e.g. CTB 11, 25, 76).
+    c_coords = [(st["lat"], st["lng"]) for st in c_stops]
+    has_circular_half_match = False
+    for rec in ctb_tds:
+        is_td_circ = ("循環" in rec["destTc"]) or ("CIRCULAR" in rec["destEn"].upper())
+        if not is_td_circ and rec.get("specialType", "0") != "0":
+            continue
+        for rseq in (1, 2):
+            gs = rseq_stops.get((rec["routeId"], rseq))
+            if gs and len(gs) > len(c_stops) + 5:
+                g_coords = [(g[1], g[2]) for g in gs]
+                cov, _ = _monotonic_coord_coverage(c_coords, g_coords, 230.0)
+                if cov >= 0.60:
+                    has_circular_half_match = True
+                    break
+        if has_circular_half_match:
+            break
+
+    matched = []
+    for rec in ctb_tds:
+        rid = rec["routeId"]
+        for rseq in (1, 2):
+            gs = rseq_stops.get((rid, rseq))
+            if not gs or len(gs) < 2:
+                continue
+            idxs = align_gtfs_to_ctb(gs, c_stops, max_dist_m=220.0)
+            cov = len(idxs) / len(gs)
+            if cov < 0.80 or len(idxs) < 2:
+                continue
+            d0 = haversine_m(gs[0][1], gs[0][2], c_stops[idxs[0]]["lat"], c_stops[idxs[0]]["lng"])
+            d1 = haversine_m(gs[-1][1], gs[-1][2], c_stops[idxs[-1]]["lat"], c_stops[idxs[-1]]["lng"])
+            if d0 <= 260.0 and d1 <= 260.0:
+                sc = schedules_by_rseq.get((rid, rseq)) or {}
+                matched.append((tuple(idxs), rec, rseq, cov, sc))
+
+    if not matched:
+        return [default_dir]
+
+    # If this CTB direction is a half-loop of a circular route and none of the split candidates
+    # is a regular (specialType=0) route, keep the circular half-loop intact!
+    if has_circular_half_match and not any(rec.get("specialType", "0") == "0" for _, rec, _, _, _ in matched):
+        return [default_dir]
+
+    # Deduplicate identical CTB stop subsets (merging schedules across day-specific TD IDs)
+    by_seq = {}
+    for seq_t, rec, rseq, cov, sc in matched:
+        sched_blocks = sum(len(v) for v in sc.values())
+        rank = (
+            0 if rec.get("specialType", "0") == "0" else 1,
+            -len(sc),
+            -sched_blocks,
+            -cov,
+        )
+        prev = by_seq.get(seq_t)
+        if prev is None:
+            by_seq[seq_t] = [rank, rec, rseq, seq_t, dict(sc)]
+        else:
+            if rank < prev[0]:
+                merged_sc = _merge_sched_dicts(sc, prev[4])
+                by_seq[seq_t] = [rank, rec, rseq, seq_t, merged_sc]
+            else:
+                prev[4] = _merge_sched_dicts(prev[4], sc)
+
+    variants = list(by_seq.values())
+
+    # Single clean TD match: keep all CTB stops, but clean slash-merged terminus title if present (e.g. 930 O)
+    if len(variants) == 1:
+        _, rec, rseq, _, merged_sc = variants[0]
+        if ("/" in ce["origTc"] or "／" in ce["origTc"] or "/" in ce["destTc"] or "／" in ce["destTc"]):
+            raw_o_tc = rec["origTc"] if rseq == 1 else rec["destTc"]
+            raw_o_en = rec["origEn"] if rseq == 1 else rec["destEn"]
+            raw_d_tc = rec["destTc"] if rseq == 1 else rec["origTc"]
+            raw_d_en = rec["destEn"] if rseq == 1 else rec["origEn"]
+            o_tc, o_en, _, _ = _split_td_note(raw_o_tc, raw_o_en)
+            d_tc, d_en, _, _ = _split_td_note(raw_d_tc, raw_d_en)
+            if o_tc:
+                default_dir["origTc"] = o_tc
+            if o_en:
+                default_dir["origEn"] = o_en
+            if d_tc:
+                default_dir["destTc"] = d_tc
+            if d_en:
+                default_dir["destEn"] = d_en
+        default_dir["_tdRec"] = rec
+        default_dir["_tdRseq"] = rseq
+        default_dir["_mergedSched"] = merged_sc
+        return [default_dir]
+
+    # Multiple distinct variants -> rank main regular route first, then specials
+    def variant_sort_key(item):
+        _, rec, _, seq_t, sc = item
+        sched_blocks = sum(len(v) for v in sc.values())
+        return (
+            0 if rec.get("specialType", "0") == "0" else 1,
+            -len(sc),
+            -sched_blocks,
+            -len(seq_t),
+        )
+
+    variants.sort(key=variant_sort_key)
+
+    out_dirs = []
+    for idx, (_, rec, rseq, seq_t, merged_sc) in enumerate(variants):
+        raw_o_tc = rec["origTc"] if rseq == 1 else rec["destTc"]
+        raw_o_en = rec["origEn"] if rseq == 1 else rec["destEn"]
+        raw_d_tc = rec["destTc"] if rseq == 1 else rec["origTc"]
+        raw_d_en = rec["destEn"] if rseq == 1 else rec["origEn"]
+
+        o_tc, o_en, o_note_tc, o_note_en = _split_td_note(raw_o_tc, raw_o_en)
+        d_tc, d_en, d_note_tc, d_note_en = _split_td_note(raw_d_tc, raw_d_en)
+        note_tc = d_note_tc or o_note_tc
+        note_en = d_note_en or o_note_en
+
+        out_dirs.append({
+            "dirId": dir_id,
+            "serviceType": str(idx + 1),
+            "kmbDir": None,
+            "ctbDir": ce["bound"],
+            "origTc": o_tc or ce["origTc"],
+            "origEn": o_en or ce["origEn"],
+            "destTc": d_tc or ce["destTc"],
+            "destEn": d_en or ce["destEn"],
+            "stops": [dict(c_stops[j]) for j in seq_t],
+            "_tdRec": rec,
+            "_tdRseq": rseq,
+            "_mergedSched": merged_sc,
+            "_tdNoteTc": note_tc,
+            "_tdNoteEn": note_en,
+        })
+
+    return out_dirs
+
+
 def build_variant_label(dir_obj, main_dir, svc_type):
     if not main_dir:
         return f"特別班次 ({svc_type})", f"Special ({svc_type})"
-    if dir_obj["destTc"] != main_dir["destTc"]:
+    note_tc = str(dir_obj.get("_tdNoteTc") or "").strip()
+    note_en = str(dir_obj.get("_tdNoteEn") or "").strip()
+    dest_diff = dir_obj["destTc"] != main_dir["destTc"]
+    orig_diff = dir_obj["origTc"] != main_dir["origTc"]
+
+    if orig_diff and dest_diff:
+        if note_tc:
+            return f"{dir_obj['origTc']}→{dir_obj['destTc']} ({note_tc})", f"{dir_obj['origEn']} → {dir_obj['destEn']} ({note_en or note_tc})"
+        return f"{dir_obj['origTc']}→{dir_obj['destTc']}", f"{dir_obj['origEn']} → {dir_obj['destEn']}"
+    if dest_diff and note_tc:
+        return f"往 {dir_obj['destTc']} ({note_tc})", f"To {dir_obj['destEn']} ({note_en or note_tc})"
+    if dest_diff:
         return f"特別往 {dir_obj['destTc']}", f"Special to {dir_obj['destEn']}"
-    if dir_obj["origTc"] != main_dir["origTc"]:
+    if orig_diff and note_tc:
+        return f"由 {dir_obj['origTc']} ({note_tc})", f"From {dir_obj['origEn']} ({note_en or note_tc})"
+    if orig_diff:
         return f"由 {dir_obj['origTc']} 開出", f"From {dir_obj['origEn']}"
+    if note_tc:
+        return note_tc, note_en or note_tc
     # Check if there's a distinct stop not in main_dir
     main_names = {s["nameTc"] for s in main_dir["stops"]}
     for s in dir_obj["stops"]:
@@ -1415,23 +1677,47 @@ def main():
         route_has_wp = False
         max_fare = 0.0
         for d in ordered:
-            td_rec, td_rseq, path, g_stops = match_td_rseq(
-                d["stops"],
-                rnum,
-                ops_list,
-                td_routes_by_num,
-                rseq_stops,
-                csdi_by_rseq,
-                csdi_by_rnum,
-                schedules_by_rseq=schedules_by_rseq,
-                is_variant=bool(d.get("isVariant")),
-            )
+            pre_td = d.pop("_tdRec", None)
+            pre_rseq = d.pop("_tdRseq", None)
+            pre_sched = d.pop("_mergedSched", None)
+            d.pop("_tdNoteTc", None)
+            d.pop("_tdNoteEn", None)
+
+            if pre_td is not None and pre_rseq is not None:
+                td_rec = pre_td
+                td_rseq = pre_rseq
+                g_stops = rseq_stops.get((td_rec["routeId"], td_rseq))
+                path = csdi_by_rseq.get((td_rec["routeId"], td_rseq))
+                if not path and d["stops"]:
+                    s0 = (d["stops"][0]["lat"], d["stops"][0]["lng"])
+                    s1 = (d["stops"][-1]["lat"], d["stops"][-1]["lng"])
+                    best_p_score = 1200.0
+                    for item in csdi_by_rnum.get(rnum, []):
+                        pts = item["pts"]
+                        if len(pts) < 2:
+                            continue
+                        sc = haversine_m(s0[0], s0[1], pts[0][0], pts[0][1]) + haversine_m(s1[0], s1[1], pts[-1][0], pts[-1][1])
+                        if sc < best_p_score:
+                            best_p_score = sc
+                            path = pts
+            else:
+                td_rec, td_rseq, path, g_stops = match_td_rseq(
+                    d["stops"],
+                    rnum,
+                    ops_list,
+                    td_routes_by_num,
+                    rseq_stops,
+                    csdi_by_rseq,
+                    csdi_by_rnum,
+                    schedules_by_rseq=schedules_by_rseq,
+                    is_variant=bool(d.get("isVariant")),
+                )
             dir_fare, jtime = enrich_stops_fares_and_offsets(d["stops"], td_rec, td_rseq, fares_by_rseq, g_stops)
             d["fare"] = dir_fare
             d["journeyMins"] = jtime
             if dir_fare > max_fare:
                 max_fare = dir_fare
-            sched = schedules_by_rseq.get((td_rec["routeId"], td_rseq)) if (td_rec and td_rseq) else None
+            sched = pre_sched if pre_sched else (schedules_by_rseq.get((td_rec["routeId"], td_rseq)) if (td_rec and td_rseq) else None)
             d["schedule"] = sched or {}
             if path and len(path) >= 2:
                 d["path"] = path
@@ -1599,17 +1885,11 @@ def main():
                 raw_dirs = []
                 for ce in c_entries:
                     dir_id = 0 if ce["bound"] == "O" else 1
-                    raw_dirs.append({
-                        "dirId": dir_id,
-                        "serviceType": "1",
-                        "kmbDir": None,
-                        "ctbDir": ce["bound"],
-                        "origTc": ce["origTc"],
-                        "origEn": ce["origEn"],
-                        "destTc": ce["destTc"],
-                        "destEn": ce["destEn"],
-                        "stops": ce["stops"],
-                    })
+                    raw_dirs.extend(
+                        split_ctb_direction_with_td(
+                            ce, dir_id, rnum, td_recs, rseq_stops, schedules_by_rseq
+                        )
+                    )
                 stats["ctb"] += 1
                 finalize_route(f"ctb-{rnum}", rnum, "CTB", ["CTB"], raw_dirs)
 

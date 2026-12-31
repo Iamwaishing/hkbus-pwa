@@ -2193,6 +2193,40 @@
       return `${routeId}__${dirIdx}__${stopId}`;
     }
 
+    function normCtbDestTc(s) {
+      return String(s || '')
+        .replace(/[\s\(\)（）\-\.\·／/]/g, '')
+        .replace(/(?:巴士總站|公共運輸交匯處|交通交匯處|總站)$/, '');
+    }
+
+    function filterCtbByVariantDest(matched, routeId, dirIdx) {
+      if (!matched || matched.length === 0) return matched;
+      const route = getRouteById(routeId);
+      if (!route || route.op !== 'CTB' || !Array.isArray(route.directions) || route.directions.length < 2) return matched;
+      const curDir = route.directions[dirIdx];
+      if (!curDir) return matched;
+      const curDest = normCtbDestTc(curDir.destTc);
+      if (!curDest) return matched;
+
+      const otherDests = [];
+      for (let i = 0; i < route.directions.length; i++) {
+        if (i === dirIdx) continue;
+        const d = route.directions[i];
+        if (d.dirId !== curDir.dirId) continue;
+        const dn = normCtbDestTc(d.destTc);
+        if (dn && dn !== curDest && !otherDests.includes(dn)) otherDests.push(dn);
+      }
+      if (otherDests.length === 0) return matched;
+
+      return matched.filter(it => {
+        const ed = normCtbDestTc(it.dest_tc);
+        if (!ed) return true;
+        if (ed === curDest || ed.includes(curDest) || curDest.includes(ed)) return true;
+        const matchesOther = otherDests.some(od => ed === od || ed.includes(od) || od.includes(ed));
+        return !matchesOther;
+      });
+    }
+
     /**
      * Fetch official live ETAs for a specific stop on a route direction.
      * Automatically handles KMB, LWB, CTB, and Jointly Operated (KMB/LWB + CTB) routes.
@@ -2244,6 +2278,7 @@
           if (matched.length === 0 && seqNum > 0) {
             matched = list.filter(it => !dirUp || String(it.dir || '').toUpperCase() === dirUp);
           }
+          matched = filterCtbByVariantDest(matched, routeId, dirIdx);
           return matched.map(it => parseOfficialEtaItem(it, 'CTB')).filter(Boolean);
         })());
       }
