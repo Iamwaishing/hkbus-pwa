@@ -1258,10 +1258,35 @@ def _split_td_note(tc_str, en_str):
     return tc, en, note_tc, note_en
 
 
-def align_gtfs_to_ctb(g_stops, ctb_stops, max_dist_m=220.0):
+CIRC_TAG_TC_RE = re.compile(r"\s*[\(（]\s*循環線\s*[\)）]\s*")
+CIRC_TAG_EN_RE = re.compile(r"\s*\(\s*circular\s*\)\s*", re.I)
+TERM_NOTE_TC_RE = re.compile(r"以(.+?)為終[點站]")
+TERM_NOTE_EN_RE = re.compile(r"terminating at\s+([^)]+)", re.I)
+
+
+def _strip_circ_tag(tc_str, en_str):
+    tc = CIRC_TAG_TC_RE.sub("", str(tc_str or "")).strip()
+    en = CIRC_TAG_EN_RE.sub("", str(en_str or "")).strip()
+    return tc, en
+
+
+def _pick_slash_side(slash_str, stop_name):
+    s = str(slash_str or "").strip()
+    if "/" not in s and "／" not in s:
+        return s
+    parts = [p.strip() for p in re.split(r"[/／]", s) if p.strip()]
+    if len(parts) < 2:
+        return s
+    for p in parts:
+        if stop_name_similar(p, stop_name):
+            return p
+    return parts[0]
+
+
+def align_gtfs_to_ctb_pairs(g_stops, ctb_stops, max_dist_m=220.0):
     """
     Optimal monotonic DP alignment from TD GTFS stops [(gseq, lat, lng), ...]
-    into a flat CTB stop list. Returns ordered list of matched ctb_stops indices.
+    into a flat CTB stop list. Returns ordered list of (g_idx, ctb_idx) pairs.
     """
     m = len(g_stops)
     n = len(ctb_stops)
@@ -1297,20 +1322,20 @@ def align_gtfs_to_ctb(g_stops, ctb_stops, max_dist_m=220.0):
                     bc, bn, bo = mc, mn, 2
             cc[j], cn[j], cch[j] = bc, bn, bo
 
-    idxs = []
+    pairs = []
     i, j = m, n
     while i > 0 and j > 0:
         op = ch[i][j]
         if op == 2:
-            idxs.append(j - 1)
+            pairs.append((i - 1, j - 1))
             i -= 1
             j -= 1
         elif op == 1:
             j -= 1
         else:
             i -= 1
-    idxs.reverse()
-    return idxs
+    pairs.reverse()
+    return pairs
 
 
 def _merge_sched_dicts(base_sched, extra_sched):
@@ -1325,15 +1350,16 @@ def split_ctb_direction_with_td(ce, dir_id, rnum, td_recs, rseq_stops, schedules
     """
     Split a flat Citybus (CTB) direction that merges regular + special variants into
     clean separate directions using official TD ROUTE_BUS.xml + GTFS stop sequences.
-    Preserves exact CTB stop IDs & seqs for live ETA while giving each variant its own
-    clean stops, terminus, timetable, section fares, and CSDI polyline.
+    Handles BOTH standard two-way CTB routes (e.g. 930) AND circular CTB routes split
+    into O/I halves alongside special variants (e.g. 797, 14, 25, 27, 48, 85, 702, 722).
     """
     c_stops = ce["stops"]
+    bound = ce["bound"]
     default_dir = {
         "dirId": dir_id,
         "serviceType": "1",
         "kmbDir": None,
-        "ctbDir": ce["bound"],
+        "ctbDir": bound,
         "origTc": ce["origTc"],
         "origEn": ce["origEn"],
         "destTc": ce["destTc"],
@@ -1347,81 +1373,122 @@ def split_ctb_direction_with_td(ce, dir_id, rnum, td_recs, rseq_stops, schedules
     if not ctb_tds:
         return [default_dir]
 
-    # Guard: detect if a TD circular route covers this CTB direction as a half-loop (e.g. CTB 11, 25, 76).
-    c_coords = [(st["lat"], st["lng"]) for st in c_stops]
-    has_circular_half_match = False
-    for rec in ctb_tds:
-        is_td_circ = ("循環" in rec["destTc"]) or ("CIRCULAR" in rec["destEn"].upper())
-        if not is_td_circ and rec.get("specialType", "0") != "0":
-            continue
-        for rseq in (1, 2):
-            gs = rseq_stops.get((rec["routeId"], rseq))
-            if gs and len(gs) > len(c_stops) + 5:
-                g_coords = [(g[1], g[2]) for g in gs]
-                cov, _ = _monotonic_coord_coverage(c_coords, g_coords, 230.0)
-                if cov >= 0.60:
-                    has_circular_half_match = True
-                    break
-        if has_circular_half_match:
-            break
-
     matched = []
     for rec in ctb_tds:
         rid = rec["routeId"]
+        is_td_circ_name = ("循環" in rec["destTc"]) or ("CIRCULAR" in rec["destEn"].upper())
         for rseq in (1, 2):
             gs = rseq_stops.get((rid, rseq))
             if not gs or len(gs) < 2:
                 continue
-            idxs = align_gtfs_to_ctb(gs, c_stops, max_dist_m=220.0)
-            cov = len(idxs) / len(gs)
-            if cov < 0.80 or len(idxs) < 2:
+            pairs = align_gtfs_to_ctb_pairs(gs, c_stops, max_dist_m=220.0)
+            if len(pairs) < 2:
                 continue
-            d0 = haversine_m(gs[0][1], gs[0][2], c_stops[idxs[0]]["lat"], c_stops[idxs[0]]["lng"])
-            d1 = haversine_m(gs[-1][1], gs[-1][2], c_stops[idxs[-1]]["lat"], c_stops[idxs[-1]]["lng"])
-            if d0 <= 260.0 and d1 <= 260.0:
-                sc = schedules_by_rseq.get((rid, rseq)) or {}
-                matched.append((tuple(idxs), rec, rseq, cov, sc))
+            g_idxs = [p[0] for p in pairs]
+            c_idxs = [p[1] for p in pairs]
+            cov_g = len(pairs) / len(gs)
+            sc = schedules_by_rseq.get((rid, rseq)) or {}
+
+            # Mode 1: Full-route match (entire TD direction fits inside CTB stop list)
+            if cov_g >= 0.80:
+                d0 = haversine_m(gs[0][1], gs[0][2], c_stops[c_idxs[0]]["lat"], c_stops[c_idxs[0]]["lng"])
+                d1 = haversine_m(gs[-1][1], gs[-1][2], c_stops[c_idxs[-1]]["lat"], c_stops[c_idxs[-1]]["lng"])
+                if d0 <= 260.0 and d1 <= 260.0:
+                    matched.append((tuple(c_idxs), rec, rseq, cov_g, sc, False))
+                    continue
+
+            # Mode 2: Circular half-loop match (TD is circular full loop, CTB splits into O & I halves)
+            is_td_circ = is_td_circ_name or (
+                len(gs) >= 6 and haversine_m(gs[0][1], gs[0][2], gs[-1][1], gs[-1][2]) < 350.0
+            )
+            if is_td_circ and rseq == 1:
+                g_span = g_idxs[-1] - g_idxs[0] + 1
+                min_half = max(4, int(len(gs) * 0.35))
+                if len(pairs) >= min_half and (len(pairs) / max(1, g_span)) >= 0.78:
+                    if bound == "O" and g_idxs[0] <= 2:
+                        d0 = haversine_m(gs[g_idxs[0]][1], gs[g_idxs[0]][2], c_stops[c_idxs[0]]["lat"], c_stops[c_idxs[0]]["lng"])
+                        if d0 <= 260.0:
+                            matched.append((tuple(c_idxs), rec, rseq, len(pairs) / g_span, sc, True))
+                    elif bound == "I" and g_idxs[-1] >= len(gs) - 3:
+                        d1 = haversine_m(gs[g_idxs[-1]][1], gs[g_idxs[-1]][2], c_stops[c_idxs[-1]]["lat"], c_stops[c_idxs[-1]]["lng"])
+                        if d1 <= 260.0:
+                            matched.append((tuple(c_idxs), rec, rseq, len(pairs) / g_span, sc, True))
 
     if not matched:
         return [default_dir]
 
-    # If this CTB direction is a half-loop of a circular route and none of the split candidates
-    # is a regular (specialType=0) route, keep the circular half-loop intact!
-    if has_circular_half_match and not any(rec.get("specialType", "0") == "0" for _, rec, _, _, _ in matched):
-        return [default_dir]
-
     # Deduplicate identical CTB stop subsets (merging schedules across day-specific TD IDs)
     by_seq = {}
-    for seq_t, rec, rseq, cov, sc in matched:
+    for seq_t, rec, rseq, cov, sc, is_half in matched:
         sched_blocks = sum(len(v) for v in sc.values())
         rank = (
             0 if rec.get("specialType", "0") == "0" else 1,
             -len(sc),
             -sched_blocks,
+            1 if is_half else 0,
             -cov,
         )
         prev = by_seq.get(seq_t)
         if prev is None:
-            by_seq[seq_t] = [rank, rec, rseq, seq_t, dict(sc)]
+            by_seq[seq_t] = [rank, rec, rseq, seq_t, dict(sc), is_half]
         else:
             if rank < prev[0]:
                 merged_sc = _merge_sched_dicts(sc, prev[4])
-                by_seq[seq_t] = [rank, rec, rseq, seq_t, merged_sc]
+                by_seq[seq_t] = [rank, rec, rseq, seq_t, merged_sc, is_half]
             else:
                 prev[4] = _merge_sched_dicts(prev[4], sc)
 
     variants = list(by_seq.values())
 
-    # Single clean TD match: keep all CTB stops, but clean slash-merged terminus title if present (e.g. 930 O)
+    def _resolve_termini(rec, rseq, seq_t, is_half):
+        first_st = c_stops[seq_t[0]]
+        last_st = c_stops[seq_t[-1]]
+
+        if is_half:
+            o_raw_tc, o_raw_en, o_n_tc, o_n_en = _split_td_note(rec["origTc"], rec["origEn"])
+            d_raw_tc, d_raw_en, d_n_tc, d_n_en = _split_td_note(rec["destTc"], rec["destEn"])
+            o_raw_tc, o_raw_en = _strip_circ_tag(o_raw_tc, o_raw_en)
+            d_raw_tc, d_raw_en = _strip_circ_tag(d_raw_tc, d_raw_en)
+            note_tc = d_n_tc or o_n_tc
+            note_en = d_n_en or o_n_en
+            if bound == "O":
+                o_tc = _pick_slash_side(o_raw_tc, first_st["nameTc"])
+                o_en = _pick_slash_side(o_raw_en, first_st["nameEn"])
+                d_tc = d_raw_tc
+                d_en = d_raw_en
+            else:
+                o_tc = d_raw_tc
+                o_en = d_raw_en
+                # Check if TD note specifies a special inbound terminus (e.g. 以將軍澳工業邨為終點)
+                m_term_tc = TERM_NOTE_TC_RE.search(note_tc) if note_tc else None
+                m_term_en = TERM_NOTE_EN_RE.search(note_en) if note_en else None
+                if m_term_tc:
+                    d_tc = m_term_tc.group(1).strip()
+                    d_en = m_term_en.group(1).strip() if m_term_en else last_st["nameEn"]
+                    note_tc = ""
+                    note_en = ""
+                else:
+                    d_tc = _pick_slash_side(o_raw_tc, last_st["nameTc"])
+                    d_en = _pick_slash_side(o_raw_en, last_st["nameEn"])
+            return o_tc, o_en, d_tc, d_en, note_tc, note_en
+
+        raw_o_tc = rec["origTc"] if rseq == 1 else rec["destTc"]
+        raw_o_en = rec["origEn"] if rseq == 1 else rec["destEn"]
+        raw_d_tc = rec["destTc"] if rseq == 1 else rec["origTc"]
+        raw_d_en = rec["destEn"] if rseq == 1 else rec["origEn"]
+        o_tc, o_en, o_note_tc, o_note_en = _split_td_note(raw_o_tc, raw_o_en)
+        d_tc, d_en, d_note_tc, d_note_en = _split_td_note(raw_d_tc, raw_d_en)
+        o_tc = _pick_slash_side(o_tc, first_st["nameTc"])
+        d_tc = _pick_slash_side(d_tc, last_st["nameTc"])
+        return o_tc, o_en, d_tc, d_en, (d_note_tc or o_note_tc), (d_note_en or o_note_en)
+
+    # Single TD match: only bind & clean terminus title if regular or covers >=85% of CTB stops
     if len(variants) == 1:
-        _, rec, rseq, _, merged_sc = variants[0]
+        _, rec, rseq, seq_t, merged_sc, is_half = variants[0]
+        if rec.get("specialType", "0") != "0" and len(seq_t) < len(c_stops) * 0.85:
+            return [default_dir]
         if ("/" in ce["origTc"] or "／" in ce["origTc"] or "/" in ce["destTc"] or "／" in ce["destTc"]):
-            raw_o_tc = rec["origTc"] if rseq == 1 else rec["destTc"]
-            raw_o_en = rec["origEn"] if rseq == 1 else rec["destEn"]
-            raw_d_tc = rec["destTc"] if rseq == 1 else rec["origTc"]
-            raw_d_en = rec["destEn"] if rseq == 1 else rec["origEn"]
-            o_tc, o_en, _, _ = _split_td_note(raw_o_tc, raw_o_en)
-            d_tc, d_en, _, _ = _split_td_note(raw_d_tc, raw_d_en)
+            o_tc, o_en, d_tc, d_en, _, _ = _resolve_termini(rec, rseq, seq_t, is_half)
             if o_tc:
                 default_dir["origTc"] = o_tc
             if o_en:
@@ -1437,7 +1504,7 @@ def split_ctb_direction_with_td(ce, dir_id, rnum, td_recs, rseq_stops, schedules
 
     # Multiple distinct variants -> rank main regular route first, then specials
     def variant_sort_key(item):
-        _, rec, _, seq_t, sc = item
+        _, rec, _, seq_t, sc, is_half = item
         sched_blocks = sum(len(v) for v in sc.values())
         return (
             0 if rec.get("specialType", "0") == "0" else 1,
@@ -1449,22 +1516,13 @@ def split_ctb_direction_with_td(ce, dir_id, rnum, td_recs, rseq_stops, schedules
     variants.sort(key=variant_sort_key)
 
     out_dirs = []
-    for idx, (_, rec, rseq, seq_t, merged_sc) in enumerate(variants):
-        raw_o_tc = rec["origTc"] if rseq == 1 else rec["destTc"]
-        raw_o_en = rec["origEn"] if rseq == 1 else rec["destEn"]
-        raw_d_tc = rec["destTc"] if rseq == 1 else rec["origTc"]
-        raw_d_en = rec["destEn"] if rseq == 1 else rec["origEn"]
-
-        o_tc, o_en, o_note_tc, o_note_en = _split_td_note(raw_o_tc, raw_o_en)
-        d_tc, d_en, d_note_tc, d_note_en = _split_td_note(raw_d_tc, raw_d_en)
-        note_tc = d_note_tc or o_note_tc
-        note_en = d_note_en or o_note_en
-
+    for idx, (_, rec, rseq, seq_t, merged_sc, is_half) in enumerate(variants):
+        o_tc, o_en, d_tc, d_en, note_tc, note_en = _resolve_termini(rec, rseq, seq_t, is_half)
         out_dirs.append({
             "dirId": dir_id,
             "serviceType": str(idx + 1),
             "kmbDir": None,
-            "ctbDir": ce["bound"],
+            "ctbDir": bound,
             "origTc": o_tc or ce["origTc"],
             "origEn": o_en or ce["origEn"],
             "destTc": d_tc or ce["destTc"],
@@ -1485,8 +1543,19 @@ def build_variant_label(dir_obj, main_dir, svc_type):
         return f"特別班次 ({svc_type})", f"Special ({svc_type})"
     note_tc = str(dir_obj.get("_tdNoteTc") or "").strip()
     note_en = str(dir_obj.get("_tdNoteEn") or "").strip()
+    same_first_stop = (
+        dir_obj.get("stops")
+        and main_dir.get("stops")
+        and dir_obj["stops"][0].get("id") == main_dir["stops"][0].get("id")
+    )
+    if same_first_stop and dir_obj["origTc"] != main_dir["origTc"]:
+        # Align stale TD XML origin name when both variants start at the exact same physical stop (e.g. 797 LOHAS Park)
+        if not stop_name_similar(dir_obj["origTc"], dir_obj["stops"][0].get("nameTc", "")):
+            dir_obj["origTc"] = main_dir["origTc"]
+            dir_obj["origEn"] = main_dir["origEn"]
+
     dest_diff = dir_obj["destTc"] != main_dir["destTc"]
-    orig_diff = dir_obj["origTc"] != main_dir["origTc"]
+    orig_diff = (dir_obj["origTc"] != main_dir["origTc"]) and not same_first_stop
 
     if orig_diff and dest_diff:
         if note_tc:
