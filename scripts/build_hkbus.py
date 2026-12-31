@@ -1538,11 +1538,25 @@ def split_ctb_direction_with_td(ce, dir_id, rnum, td_recs, rseq_stops, schedules
     return out_dirs
 
 
-def build_variant_label(dir_obj, main_dir, svc_type):
+def _short_stop_label(name):
+    s = str(name or "").strip()
+    if not s:
+        return ""
+    # Strip verbose CTB road suffix after comma (e.g. "M+, 博物館道" -> "M+")
+    return re.split(r"[,，]", s, maxsplit=1)[0].strip() or s
+
+
+def build_variant_label(dir_obj, main_dir, svc_type, td_rec=None):
     if not main_dir:
         return f"特別班次 ({svc_type})", f"Special ({svc_type})"
     note_tc = str(dir_obj.get("_tdNoteTc") or "").strip()
     note_en = str(dir_obj.get("_tdNoteEn") or "").strip()
+    if not note_tc and td_rec:
+        _, _, d_n_tc, d_n_en = _split_td_note(td_rec.get("destTc", ""), td_rec.get("destEn", ""))
+        _, _, o_n_tc, o_n_en = _split_td_note(td_rec.get("origTc", ""), td_rec.get("origEn", ""))
+        note_tc = d_n_tc or o_n_tc
+        note_en = d_n_en or o_n_en
+
     same_first_stop = (
         dir_obj.get("stops")
         and main_dir.get("stops")
@@ -1571,12 +1585,140 @@ def build_variant_label(dir_obj, main_dir, svc_type):
         return f"由 {dir_obj['origTc']} 開出", f"From {dir_obj['origEn']}"
     if note_tc:
         return note_tc, note_en or note_tc
-    # Check if there's a distinct stop not in main_dir
+
+    # 1. Distinct extra stop not in main_dir
     main_names = {s["nameTc"] for s in main_dir["stops"]}
     for s in dir_obj["stops"]:
         if s["nameTc"] not in main_names:
-            return f"特別經 {s['nameTc']}", f"Special via {s['nameEn']}"
+            return f"特別經 {_short_stop_label(s['nameTc'])}", f"Special via {_short_stop_label(s['nameEn'])}"
+
+    # 2. Stops omitted compared to main_dir (express / skips stops)
+    v_names = {s["nameTc"] for s in dir_obj["stops"]}
+    skipped = []
+    seen_sk = set()
+    for s in main_dir["stops"]:
+        nm = s["nameTc"]
+        if nm not in v_names and nm not in seen_sk:
+            seen_sk.add(nm)
+            skipped.append(s)
+    if skipped:
+        if len(dir_obj["stops"]) <= 2:
+            return "直達班次", "Non-stop Express"
+        s0_tc = _short_stop_label(skipped[0]["nameTc"])
+        s0_en = _short_stop_label(skipped[0]["nameEn"])
+        if len(skipped) == 1:
+            return f"不停 {s0_tc}", f"Omits {s0_en}"
+        return f"不停 {s0_tc} 等{len(skipped)}站", f"Omits {s0_en} (+{len(skipped) - 1})"
+
+    # 3. Same stop set but extra repeat visit (e.g. both-way detour on circular/loop)
+    main_counts = defaultdict(int)
+    for s in main_dir["stops"]:
+        main_counts[s["nameTc"]] += 1
+    v_counts = defaultdict(int)
+    for s in dir_obj["stops"]:
+        v_counts[s["nameTc"]] += 1
+    for s in dir_obj["stops"]:
+        if v_counts[s["nameTc"]] > main_counts[s["nameTc"]]:
+            return f"來回經 {_short_stop_label(s['nameTc'])}", f"Both-way via {_short_stop_label(s['nameEn'])}"
+
     return f"特別班次 {svc_type}", f"Special {svc_type}"
+
+
+def disambiguate_variant_labels(ordered):
+    """
+    Ensure every special variant within the same dirId has a distinct, descriptive pill label.
+    Distinguishes colliding siblings by extra stop, omitted stop, or double-visit vs single-visit.
+    """
+    groups = defaultdict(list)
+    for d in ordered:
+        if d.get("isVariant"):
+            groups[(d["dirId"], d.get("variantLabelTc", ""))].append(d)
+
+    for (did, base_tc), dup_list in groups.items():
+        if len(dup_list) < 2:
+            continue
+
+        # Precompute stop name counts per colliding variant
+        counts_list = []
+        stop_en_by_tc = {}
+        for d in dup_list:
+            cnt = defaultdict(int)
+            for s in d["stops"]:
+                cnt[s["nameTc"]] += 1
+                stop_en_by_tc.setdefault(s["nameTc"], s["nameEn"])
+            counts_list.append(cnt)
+
+        # Case A: Circular double-visit vs single-visit on "特別經 <stop>" (e.g. R8, 273A)
+        if base_tc.startswith("特別經 "):
+            target_stop = base_tc[len("特別經 "):].strip()
+            visit_nums = [
+                sum(v for k, v in cnt.items() if _short_stop_label(k) == target_stop or k == target_stop)
+                for cnt in counts_list
+            ]
+            if len(set(visit_nums)) == len(dup_list) and max(visit_nums) >= 2 and min(visit_nums) == 1:
+                for d, vn in zip(dup_list, visit_nums):
+                    base_en = d.get("variantLabelEn", "")
+                    en_stop = base_en[len("Special via "):].strip() if base_en.startswith("Special via ") else target_stop
+                    if vn >= 2:
+                        d["variantLabelTc"] = f"來回經 {target_stop}"
+                        d["variantLabelEn"] = f"Both-way via {en_stop}"
+                    else:
+                        d["variantLabelTc"] = f"單向經 {target_stop}"
+                        d["variantLabelEn"] = f"One-way via {en_stop}"
+                continue
+
+        # Case B: Differentiate by unique extra stop or omitted stop among colliding siblings
+        common_stops = set(counts_list[0].keys())
+        union_stops = set()
+        for cnt in counts_list:
+            common_stops &= set(cnt.keys())
+            union_stops |= set(cnt.keys())
+
+        for idx, d in enumerate(dup_list):
+            cur_set = set(counts_list[idx].keys())
+            others_union = set()
+            others_common = None
+            for j, cnt in enumerate(counts_list):
+                if j == idx:
+                    continue
+                s_j = set(cnt.keys())
+                others_union |= s_j
+                others_common = s_j if others_common is None else (others_common & s_j)
+            others_common = others_common or set()
+
+            # 1. Stop unique to this variant (not in any colliding sibling)
+            uniq_extra = [s for s in d["stops"] if s["nameTc"] not in others_union]
+            if uniq_extra:
+                ex_tc = _short_stop_label(uniq_extra[0]["nameTc"])
+                ex_en = _short_stop_label(uniq_extra[0]["nameEn"])
+                if d["variantLabelTc"].startswith("特別經 "):
+                    d["variantLabelTc"] = f"{d['variantLabelTc']}・{ex_tc}"
+                    d["variantLabelEn"] = f"{d['variantLabelEn']} / {ex_en}"
+                else:
+                    d["variantLabelTc"] = f"{d['variantLabelTc']} (經{ex_tc})"
+                    d["variantLabelEn"] = f"{d['variantLabelEn']} (via {ex_en})"
+                continue
+
+            # 2. Stop omitted by this variant that ALL colliding siblings serve
+            uniq_omit = [nm for nm in others_common if nm not in cur_set]
+            if uniq_omit:
+                om_tc = _short_stop_label(uniq_omit[0])
+                om_en = _short_stop_label(stop_en_by_tc.get(uniq_omit[0], uniq_omit[0]))
+                d["variantLabelTc"] = f"{d['variantLabelTc']} (不停{om_tc})"
+                d["variantLabelEn"] = f"{d['variantLabelEn']} (omits {om_en})"
+                continue
+
+        # Final safety check: guarantee zero duplicate labels remain
+        seen_final = set()
+        for d in dup_list:
+            lbl = d["variantLabelTc"]
+            if lbl in seen_final:
+                d["variantLabelTc"] = f"{lbl} ({len(d['stops'])}站)"
+                d["variantLabelEn"] = f"{d['variantLabelEn']} ({len(d['stops'])} stops)"
+            if d["variantLabelTc"] in seen_final:
+                d["variantLabelTc"] = f"{lbl} (班次{d.get('serviceType', '')})"
+                d["variantLabelEn"] = f"{d['variantLabelEn']} (#{d.get('serviceType', '')})"
+            seen_final.add(d["variantLabelTc"])
 
 
 def extract_search_keywords(directions):
@@ -1737,20 +1879,16 @@ def main():
                 ordered.append(main_by_dirid[did])
         for d in raw_dirs:
             if d["isVariant"]:
-                lbl_tc, lbl_en = build_variant_label(d, main_by_dirid.get(d["dirId"]), d.get("serviceType", ""))
-                d["variantLabelTc"] = lbl_tc
-                d["variantLabelEn"] = lbl_en
                 ordered.append(d)
 
         # Enrich each direction with TD fares, schedules, offsets, CSDI waypoints
         route_has_wp = False
         max_fare = 0.0
+        main_td_id_by_dirid = {}
         for d in ordered:
             pre_td = d.pop("_tdRec", None)
             pre_rseq = d.pop("_tdRseq", None)
             pre_sched = d.pop("_mergedSched", None)
-            d.pop("_tdNoteTc", None)
-            d.pop("_tdNoteEn", None)
 
             if pre_td is not None and pre_rseq is not None:
                 td_rec = pre_td
@@ -1793,6 +1931,19 @@ def main():
                 route_has_wp = True
             else:
                 d["path"] = []
+
+            if not d["isVariant"]:
+                if td_rec:
+                    main_td_id_by_dirid[d["dirId"]] = td_rec["routeId"]
+            else:
+                distinct_td = td_rec if (td_rec and td_rec["routeId"] != main_td_id_by_dirid.get(d["dirId"])) else None
+                lbl_tc, lbl_en = build_variant_label(d, main_by_dirid.get(d["dirId"]), d.get("serviceType", ""), td_rec=distinct_td)
+                d["variantLabelTc"] = lbl_tc
+                d["variantLabelEn"] = lbl_en
+            d.pop("_tdNoteTc", None)
+            d.pop("_tdNoteEn", None)
+
+        disambiguate_variant_labels(ordered)
 
         if route_has_wp:
             stats["withWaypoints"] += 1
