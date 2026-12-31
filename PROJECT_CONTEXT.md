@@ -56,8 +56,8 @@ hkbus-pwa/
 * **JSON 分片格式**：
   * `data/meta.json`：`generatedAt`、`generatedDate`、`counts`、`holidays`（`YYYYMMDD` 陣列，用於班次表自動選中紅日）。
   * `data/routes_summary.json`：路線總索引（供 Numpad Trie、`路線` 頁及 `🔤 文字搜尋` 關鍵字 `kw` 使用），欄位精簡：`id, n, op, ops, c, tc, oTc, oEn, dTc, dEn, iTc, iEn, iOTc, iOEn, iIdx, f, circ, oV, iV, kw`。
-  * `data/stops_compact.json`：`[stopKey, nameTc, nameEn, pole, lat, lng, co, rawId]` 陣列（供「附近」及「同站其他路線」秒速計距離）。
-  * `data/stop_routes_map.json`：`stopKey -> [[routeId, dirIdx, seq, serviceType, apiDir, unifiedStopId, isVariant], ...]`。
+  * `data/stops_compact.json`：`[stopKey, nameTc, nameEn, pole, lat, lng]` 精簡陣列（`co`／`rawId` 由 `stopKey` 拆出，供「附近」及「同站其他路線」秒速計距離）。
+  * `data/stop_routes_map.json`：`stopKey -> [[routeId, dirIdx, seq, serviceType, apiDir, unifiedStopIdOrEmpty], ...]`（只收錄主線方向，且 `unifiedStopId === stopKey` 時存 `""` 以大幅瘦身）。
   * `data/routes/<routeId>.json`：單線完整資料（含 `directions[]`，每方向有 `dirId, isVariant, serviceType, variantLabelTc/En, kmbDir, ctbDir, fare, journeyMins, schedule.{wk,sat,sun}, path[[lat,lng]...], stops[]`，每個站同時記住 `kmbId/kmbSeq` 與 `ctbId/ctbSeq`、`pole` 站柱編號、`fare`、`twoWay`、`minFare`、`offsetMins`）。
 
 ---

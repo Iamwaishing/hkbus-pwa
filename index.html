@@ -9,10 +9,10 @@
   <meta id="meta-theme-color" name="theme-color" content="#f3f5fc" />
   <title>HKBus — 香港巴士實時到站 | HK Bus Live</title>
 
-  <!-- Fonts: Inter + Noto Sans TC -->
+  <!-- Font: Inter (latin/tabular numerals) + Native HK CJK System Fonts (PingFang HK / TC — zero CJK font download) -->
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Noto+Sans+TC:wght@400;500;700&display=swap" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
 
   <!-- Open-Source Map Library: Leaflet (Pure OpenStreetMap — Zero API Key) -->
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" media="print" onload="this.media='all'" crossorigin="" />
@@ -27,7 +27,7 @@
       theme: {
         extend: {
           fontFamily: {
-            sans: ['Inter', 'Noto Sans TC', '-apple-system', 'BlinkMacSystemFont', 'sans-serif'],
+            sans: ['Inter', '-apple-system', 'BlinkMacSystemFont', '"PingFang HK"', '"PingFang TC"', '"Hiragino Sans TC"', '"Microsoft JhengHei"', 'sans-serif'],
           },
         },
       },
@@ -679,10 +679,34 @@
     // Stamped automatically by GitHub Actions on deploy; stays untouched in local preview
     const APP_VERSION = '__APP_VERSION__';
     const IS_STAMPED_BUILD = APP_VERSION !== ('__' + 'APP_VERSION' + '__');
+    const APP_BUILT_AT = '__APP_BUILT_AT__';
+    const IS_STAMPED_BUILT_AT = APP_BUILT_AT !== ('__' + 'APP_BUILT_AT' + '__');
     let appUpdateChecking = false;
     let lastAppUpdateCheckAt = 0;
     let pendingAppUpdateVersion = null;
     let dismissedAppUpdateVersion = null;
+
+    function formatAppBuiltAt(isoStr) {
+      if (!isoStr || isoStr === ('__' + 'APP_BUILT_AT' + '__')) return '';
+      const d = new Date(isoStr);
+      if (Number.isNaN(d.getTime())) return '';
+      const hkPrefix = typeof t === 'function' ? t('app_tz_hk') : 'HK';
+      try {
+        const parts = new Intl.DateTimeFormat('en-GB', {
+          timeZone: 'Asia/Hong_Kong',
+          year: 'numeric',
+          month: '2-digit',
+          day: '2-digit',
+          hour: '2-digit',
+          minute: '2-digit',
+          hourCycle: 'h23'
+        }).formatToParts(d);
+        const pick = (type) => (parts.find(p => p.type === type) || {}).value || '';
+        return `${hkPrefix} ${pick('year')}-${pick('month')}-${pick('day')} ${pick('hour')}:${pick('minute')}`;
+      } catch {
+        return `${hkPrefix} ${d.toISOString().slice(0, 16).replace('T', ' ')}`;
+      }
+    }
 
     function updateAppUpdateBannerUI() {
       const wrap = document.getElementById('app-update-banner-wrap');
@@ -964,8 +988,6 @@
         osm_only_title: 'OpenStreetMap ＋ 香港政府 CSDI 道路幾何',
         osm_only_desc: '100% 免費免帳號，路線自動貼齊香港真實馬路轉彎',
         osm_dark_filter_label: '深色模式自動套用夜間地圖濾鏡',
-        joint_merge_label: '聯營線自動合併班次',
-        joint_merge_desc: '開啟後 104、112、681、968 等九巴／龍運＋城巴班次自動合流按到站時間排序',
         nearby_radius_label: '附近車站搜尋半徑',
         data_status_label: '香港官方數據連線狀態 (data.gov.hk)',
         data_mode_live: '已連線香港官方巴士資料庫',
@@ -1020,6 +1042,8 @@
         gmaps_stop_btn: 'Google Maps',
         app_version_label: '應用程式版本',
         app_version_local: '本地預覽版',
+        app_updated_at_label: '更新時間：',
+        app_tz_hk: '香港',
         check_update_btn: '檢查更新',
         toast_checking_update: '正在檢查更新...',
         toast_update_found: '發現新版本，正在自動更新...',
@@ -1048,7 +1072,6 @@
         journey_plan_btn: '預算落車',
         same_stop_btn: '同站路線',
         timetable_short_btn: '班次車費',
-        journey_alight_short_btn: '落車',
         journey_pick_title: '請喺下方點選「落車站」',
         journey_board_tag: '上車',
         journey_alight_tag: '落車',
@@ -1089,12 +1112,10 @@
         tt_no_sched_hint: '請切換上方其他日子分頁，或以實時到站預報為準',
         tt_source_label: '來源：運輸署 GTFS (香港時間)',
         tt_stop_fare_info: '此站上車收費',
-        sb_title: '同站其他路線（電子站牌）',
         sb_sub: '顯示此站及 50 米內相鄰站柱全部路線實時到站',
         sb_loading: '讀取同站全部路線實時到站中...',
         sb_empty: '此站暫無其他路線資料',
         sb_count: '條路線經過此站',
-        sb_same_pole: '同站',
         ptr_pull: '下拉更新實時到站',
         ptr_release: '放手立即更新',
         ptr_refreshing: '更新官方實時到站中...',
@@ -1170,8 +1191,6 @@
         osm_only_title: 'OpenStreetMap + HKSAR CSDI Waypoints',
         osm_only_desc: '100% free & keyless — routes follow real Hong Kong roads',
         osm_dark_filter_label: 'Auto night-mode map filter in Dark Theme',
-        joint_merge_label: 'Merge Jointly Operated Route ETAs',
-        joint_merge_desc: 'Automatically combines KMB/LWB + Citybus departures sorted by arrival time (e.g. 104, 112, 681, 968)',
         nearby_radius_label: 'Nearby Stop Search Radius',
         data_status_label: 'Hong Kong Open Data Status (data.gov.hk)',
         data_mode_live: 'Connected to Official HK Bus Dataset',
@@ -1226,6 +1245,8 @@
         gmaps_stop_btn: 'Google Maps',
         app_version_label: 'App Version',
         app_version_local: 'Local Preview',
+        app_updated_at_label: 'Updated: ',
+        app_tz_hk: 'HK',
         check_update_btn: 'Check Update',
         toast_checking_update: 'Checking for updates...',
         toast_update_found: 'New version found, updating...',
@@ -1254,7 +1275,6 @@
         journey_plan_btn: 'Trip & Alight',
         same_stop_btn: 'Stop Board',
         timetable_short_btn: 'Headways',
-        journey_alight_short_btn: 'Alight',
         journey_pick_title: 'Tap your destination stop below',
         journey_board_tag: 'Board',
         journey_alight_tag: 'Alight',
@@ -1295,12 +1315,10 @@
         tt_no_sched_hint: 'Switch day tabs above or refer to live ETA arrivals',
         tt_source_label: 'Source: TD GTFS (HKT)',
         tt_stop_fare_info: 'Boarding fare at this stop',
-        sb_title: 'Other Routes at This Stop',
         sb_sub: 'Live arrivals for all KMB, LWB & Citybus routes within 50m',
         sb_loading: 'Fetching live ETAs for all routes at this stop...',
         sb_empty: 'No other routes found at this stop',
         sb_count: 'route(s) at this stop',
-        sb_same_pole: 'Same stop',
         ptr_pull: 'Pull to refresh live ETAs',
         ptr_release: 'Release to refresh',
         ptr_refreshing: 'Refreshing live ETAs...',
@@ -1314,7 +1332,7 @@
     };
 
     /**
-     * 4. 7 FULL-SURFACE COLOUR THEMES (Exact UKBus Token System, HK Localized Names)
+     * 4. 7 FULL-SURFACE COLOUR THEMES (HKBus Token System, HK Localized Names)
      */
     const COLOR_THEMES = {
       indigo: {
@@ -1986,6 +2004,19 @@
       }
     }
 
+    function getDataVersionQuery() {
+      const v = state.meta && (state.meta.generatedAt || state.meta.generatedDate);
+      return v ? `?v=${encodeURIComponent(v)}` : '';
+    }
+
+    function unpackCompactStop(s, distM) {
+      const key = s[0];
+      const dashIdx = key.indexOf('-');
+      const co = s[6] || (dashIdx > 0 ? key.slice(0, dashIdx).toUpperCase() : 'KMB');
+      const rawId = s[7] || (dashIdx > 0 ? key.slice(dashIdx + 1) : key);
+      return { key, nameTc: s[1], nameEn: s[2], pole: s[3], lat: s[4], lng: s[5], co, rawId, distM };
+    }
+
     async function ensureStopsIndexLoaded() {
       if (state.dataInitPromise) {
         try { await state.dataInitPromise; } catch {}
@@ -1997,18 +2028,19 @@
         const srMap = {};
         for (const r of FALLBACK_HK_ROUTES) {
           r.directions.forEach((d, dIdx) => {
+            if (d.isVariant) return;
             d.stops.forEach(st => {
               if (st.kmbId) {
                 const sk = `kmb-${st.kmbId}`;
-                stopsArr.push([sk, st.nameTc, st.nameEn, st.pole || '', st.lat, st.lng, 'KMB', st.kmbId]);
+                stopsArr.push([sk, st.nameTc, st.nameEn, st.pole || '', st.lat, st.lng]);
                 srMap[sk] = srMap[sk] || [];
-                srMap[sk].push([r.id, dIdx, st.kmbSeq, d.serviceType || '1', d.kmbDir || 'O', st.id, 0]);
+                srMap[sk].push([r.id, dIdx, st.kmbSeq, d.serviceType || '1', d.kmbDir || 'O', st.id === sk ? '' : st.id]);
               }
               if (st.ctbId) {
                 const sk = `ctb-${st.ctbId}`;
-                stopsArr.push([sk, st.nameTc, st.nameEn, st.pole || '', st.lat, st.lng, 'CTB', st.ctbId]);
+                stopsArr.push([sk, st.nameTc, st.nameEn, st.pole || '', st.lat, st.lng]);
                 srMap[sk] = srMap[sk] || [];
-                srMap[sk].push([r.id, dIdx, st.ctbSeq, '1', d.ctbDir || 'O', st.id, 0]);
+                srMap[sk].push([r.id, dIdx, st.ctbSeq, '1', d.ctbDir || 'O', st.id === sk ? '' : st.id]);
               }
             });
           });
@@ -2019,9 +2051,10 @@
       }
 
       if (state.stopsIndexLoading) return state.stopsIndexLoading;
+      const vq = getDataVersionQuery();
       state.stopsIndexLoading = Promise.all([
-        fetch(`${HK_CONFIG.dataBaseUrl}/stops_compact.json`, { cache: 'no-cache' }).then(r => r.json()),
-        fetch(`${HK_CONFIG.dataBaseUrl}/stop_routes_map.json`, { cache: 'no-cache' }).then(r => r.json())
+        fetch(`${HK_CONFIG.dataBaseUrl}/stops_compact.json${vq}`, { cache: 'no-cache' }).then(r => r.json()),
+        fetch(`${HK_CONFIG.dataBaseUrl}/stop_routes_map.json${vq}`, { cache: 'no-cache' }).then(r => r.json())
       ]).then(([stopsArr, srMap]) => {
         state.stopsCompact = Array.isArray(stopsArr) ? stopsArr : [];
         state.stopRoutesMap = srMap || {};
@@ -2044,7 +2077,7 @@
         state.routeDetailsCache[routeId] = fb;
         return fb;
       }
-      const res = await fetch(`${HK_CONFIG.dataBaseUrl}/routes/${encodeURIComponent(routeId)}.json`);
+      const res = await fetch(`${HK_CONFIG.dataBaseUrl}/routes/${encodeURIComponent(routeId)}.json${getDataVersionQuery()}`, { cache: 'no-cache' });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
       state.routeDetailsCache[routeId] = data;
@@ -2323,7 +2356,7 @@
         if (Math.abs(sLat - uLat) > latDelta || Math.abs(sLng - uLng) > lngDelta) continue;
         const distM = haversineM(uLat, uLng, sLat, sLng);
         if (distM <= radiusM) {
-          nearStops.push({ key: s[0], nameTc: s[1], nameEn: s[2], pole: s[3], lat: sLat, lng: sLng, co: s[6], rawId: s[7], distM });
+          nearStops.push(unpackCompactStop(s, distM));
         }
       }
       nearStops.sort((a, b) => a.distM - b.distM);
@@ -2333,8 +2366,9 @@
       for (const st of nearStops) {
         const entries = state.stopRoutesMap[st.key] || [];
         for (const rec of entries) {
-          const [routeId, dirIdx, seq, svcType, apiDir, unifiedStopId, isVar] = rec;
+          const [routeId, dirIdx, seq, svcType, apiDir, rawUnifiedStopId, isVar] = rec;
           if (isVar) continue; // Keep Nearby uncluttered with main directions
+          const unifiedStopId = rawUnifiedStopId || st.key;
           const summary = getRouteSummaryById(routeId);
           if (!summary) continue;
 
@@ -2989,7 +3023,7 @@
         if (Math.abs(s[4] - stop.lat) > 0.0007 || Math.abs(s[5] - stop.lng) > 0.0007) continue;
         const d = haversineM(stop.lat, stop.lng, s[4], s[5]);
         if (d <= 55) {
-          matches.push({ key: s[0], nameTc: s[1], nameEn: s[2], pole: s[3], lat: s[4], lng: s[5], co: s[6], rawId: s[7], distM: d });
+          matches.push(unpackCompactStop(s, d));
         }
       }
       matches.sort((a, b) => a.distM - b.distM);
@@ -2998,8 +3032,9 @@
       for (const st of matches) {
         const entries = state.stopRoutesMap[st.key] || [];
         for (const rec of entries) {
-          const [routeId, dirIdx, seq, svcType, apiDir, unifiedStopId, isVar] = rec;
+          const [routeId, dirIdx, seq, svcType, apiDir, rawUnifiedStopId, isVar] = rec;
           if (isVar) continue;
+          const unifiedStopId = rawUnifiedStopId || st.key;
           const summary = getRouteSummaryById(routeId);
           if (!summary) continue;
           const rdKey = `${routeId}__${dirIdx}`;
@@ -3460,7 +3495,7 @@
       });
 
       if (state.activeRouteId === route.id) {
-        renderPanel({ preserveScroll: true });
+        updateActiveStopEtaInDom();
       }
     }
 
@@ -3808,7 +3843,7 @@
       // Text search mode: supports multi-token bilingual match across route number, termini, and intermediate stops (kw)
       const tokens = qLower.split(/\s+/).filter(Boolean);
       return baseList.filter(r => {
-        const hay = `${r.n} ${r.oTc} ${r.oEn} ${r.dTc} ${r.dEn} ${r.iTc} ${r.iEn} ${r.kw || ''}`.toLowerCase();
+        const hay = `${r.n} ${r.oTc} ${r.oEn} ${r.dTc} ${r.dEn} ${r.iTc} ${r.iEn} ${r.iOTc || ''} ${r.iOEn || ''} ${r.kw || ''}`.toLowerCase();
         return tokens.every(tok => hay.includes(tok));
       });
     }
@@ -4339,7 +4374,14 @@
           <div class="theme-card p-4 rounded-2xl border flex items-center justify-between gap-3">
             <div class="min-w-0">
               <div class="text-xs font-extrabold text-slate-700 dark:text-slate-200">${escapeHtml(t('app_version_label'))}</div>
-              <div class="text-[11px] font-mono text-slate-500 dark:text-slate-400 mt-0.5 truncate">${escapeHtml(IS_STAMPED_BUILD ? APP_VERSION : t('app_version_local'))}</div>
+              <div class="text-xs font-mono font-bold text-slate-600 dark:text-slate-300 mt-0.5 truncate tabular-nums">
+                ${escapeHtml(IS_STAMPED_BUILD ? APP_VERSION : t('app_version_local'))}
+              </div>
+              ${IS_STAMPED_BUILT_AT && formatAppBuiltAt(APP_BUILT_AT) ? `
+                <div class="text-[11px] text-slate-400 dark:text-slate-500 mt-0.5 leading-snug tabular-nums">
+                  ${escapeHtml(t('app_updated_at_label'))}${escapeHtml(formatAppBuiltAt(APP_BUILT_AT))}
+                </div>
+              ` : ''}
             </div>
             <button type="button" onclick="checkForAppUpdate(true)"
                     class="theme-muted-btn shrink-0 px-3.5 py-2 rounded-xl border text-xs font-bold accent-text active:scale-95 transition">↻ ${escapeHtml(t('check_update_btn'))}</button>
@@ -4547,41 +4589,7 @@
 
         let expandedHtml = '';
         if (isSelected && !state.pickingDestination) {
-          const etaEntry = getLiveEtaEntry(route.id, state.directionIdx, stop.id);
-          let etaBlockHtml = '';
-
-          if (!etaEntry || (etaEntry.loading && etaEntry.etas.length === 0)) {
-            etaBlockHtml = `
-              <div class="mt-2.5 pt-2 border-t theme-border flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
-                <span class="w-3.5 h-3.5 rounded-full border-2 border-t-transparent animate-spin accent-border-strong shrink-0"></span>
-                <span>${escapeHtml(t('eta_loading'))}</span>
-              </div>`;
-          } else if (etaEntry.etas.length === 0) {
-            etaBlockHtml = `
-              <div class="mt-2.5 py-2 px-3 rounded-xl theme-muted border text-xs font-bold text-slate-500 dark:text-slate-400">
-                ${escapeHtml(etaEntry.error ? t('eta_error') : t('eta_none'))}
-              </div>`;
-          } else {
-            const top3 = etaEntry.etas.slice(0, 3);
-            const rows = top3.map((dep, i) => {
-              const rmk = locText(dep.rmkTc, dep.rmkEn);
-              const showRmk = rmk && !/^原定班次$|^scheduled bus$/i.test(rmk);
-              return `
-                <div class="flex items-center justify-between py-1.5 ${i > 0 ? 'border-t theme-border' : ''}">
-                  <div class="flex items-center gap-1.5 min-w-0 flex-1">
-                    ${isJoint ? renderMiniOpCapsuleHtml(dep.co) : ''}
-                    ${dep.arrivalDate
-                      ? (dep.isLive
-                        ? `<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[10px] font-extrabold shrink-0"><span class="live-dot w-1.5 h-1.5 rounded-full bg-emerald-500"></span>${escapeHtml(t('live_badge'))}</span>`
-                        : `<span class="px-2 py-0.5 rounded-md theme-muted text-slate-500 dark:text-slate-400 text-[10px] font-bold shrink-0">${escapeHtml(t('sched_badge'))}</span>`)
-                      : ''}
-                    ${showRmk ? `<span class="text-[11px] font-semibold text-amber-600 dark:text-amber-400 truncate">${escapeHtml(rmk)}</span>` : ''}
-                  </div>
-                  <div class="shrink-0 pl-2">${renderEtaDisplayHtml(dep)}</div>
-                </div>`;
-            }).join('');
-            etaBlockHtml = `<div class="mt-2.5 pt-2 border-t theme-border space-y-0.5">${rows}</div>`;
-          }
+          const etaBlockHtml = `<div id="active-stop-eta-slot" data-stop-id="${escapeHtml(stop.id)}">${renderActiveStopEtaBlockHtml(route, state.directionIdx, stop)}</div>`;
 
           const fareNoticeHtml = (stopFareStr || (stop.twoWay && stop.minFare))
             ? `<div class="mt-2 flex flex-wrap items-center gap-1.5 text-[11px]">
@@ -4670,10 +4678,65 @@
             </div>
           </div>
 
-          ${renderJourneyBannerHtml(route, dir)}
+          <div id="active-journey-banner-slot">${renderJourneyBannerHtml(route, dir)}</div>
 
           <div data-scroll-area class="flex-1 overflow-y-auto px-4 pt-3 pb-28 space-y-2">${stopsHtml}</div>
         </div>`;
+    }
+
+    function renderActiveStopEtaBlockHtml(route, dirIdx, stop) {
+      const isJoint = route.op === 'JOINT';
+      const etaEntry = getLiveEtaEntry(route.id, dirIdx, stop.id);
+
+      if (!etaEntry || (etaEntry.loading && etaEntry.etas.length === 0)) {
+        return `
+          <div class="mt-2.5 pt-2 border-t theme-border flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+            <span class="w-3.5 h-3.5 rounded-full border-2 border-t-transparent animate-spin accent-border-strong shrink-0"></span>
+            <span>${escapeHtml(t('eta_loading'))}</span>
+          </div>`;
+      }
+      if (etaEntry.etas.length === 0) {
+        return `
+          <div class="mt-2.5 py-2 px-3 rounded-xl theme-muted border text-xs font-bold text-slate-500 dark:text-slate-400">
+            ${escapeHtml(etaEntry.error ? t('eta_error') : t('eta_none'))}
+          </div>`;
+      }
+      const top3 = etaEntry.etas.slice(0, 3);
+      const rows = top3.map((dep, i) => {
+        const rmk = locText(dep.rmkTc, dep.rmkEn);
+        const showRmk = rmk && !/^原定班次$|^scheduled bus$/i.test(rmk);
+        return `
+          <div class="flex items-center justify-between py-1.5 ${i > 0 ? 'border-t theme-border' : ''}">
+            <div class="flex items-center gap-1.5 min-w-0 flex-1">
+              ${isJoint ? renderMiniOpCapsuleHtml(dep.co) : ''}
+              ${dep.arrivalDate
+                ? (dep.isLive
+                  ? `<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[10px] font-extrabold shrink-0"><span class="live-dot w-1.5 h-1.5 rounded-full bg-emerald-500"></span>${escapeHtml(t('live_badge'))}</span>`
+                  : `<span class="px-2 py-0.5 rounded-md theme-muted text-slate-500 dark:text-slate-400 text-[10px] font-bold shrink-0">${escapeHtml(t('sched_badge'))}</span>`)
+                : ''}
+              ${showRmk ? `<span class="text-[11px] font-semibold text-amber-600 dark:text-amber-400 truncate">${escapeHtml(rmk)}</span>` : ''}
+            </div>
+            <div class="shrink-0 pl-2">${renderEtaDisplayHtml(dep)}</div>
+          </div>`;
+      }).join('');
+      return `<div class="mt-2.5 pt-2 border-t theme-border space-y-0.5">${rows}</div>`;
+    }
+
+    function updateActiveStopEtaInDom() {
+      if (!state.activeRouteId || !state.selectedStopId) return;
+      const route = getRouteById(state.activeRouteId);
+      const dir = route && (route.directions[state.directionIdx] || route.directions[0]);
+      const stop = dir && dir.stops.find(s => s.id === state.selectedStopId);
+      if (!route || !dir || !stop) return;
+
+      const etaSlot = document.getElementById('active-stop-eta-slot');
+      if (etaSlot && etaSlot.getAttribute('data-stop-id') === String(stop.id)) {
+        etaSlot.innerHTML = renderActiveStopEtaBlockHtml(route, state.directionIdx, stop);
+        const jbSlot = document.getElementById('active-journey-banner-slot');
+        if (jbSlot) jbSlot.innerHTML = renderJourneyBannerHtml(route, dir);
+      } else {
+        renderPanel({ preserveScroll: true });
+      }
     }
 
     function renderPanel(options = {}) {
@@ -4894,11 +4957,10 @@
         else if (mq.addListener) mq.addListener(onSys);
       }
 
-      // Tick ETA countdowns & refresh Saved tab every 20 seconds
+      // Tick Nearby ETA countdowns & refresh Saved tab every 20 seconds (Active route uses its own surgical poll timer)
       setInterval(() => {
-        if (document.hidden || swipeState.dragging) return;
-        if (state.activeRouteId) renderPanel({ preserveScroll: true });
-        else if (state.activeTab === 'saved' && state.savedStops.length > 0) refreshSavedStopsLiveEtas(true);
+        if (document.hidden || swipeState.dragging || state.activeRouteId) return;
+        if (state.activeTab === 'saved' && state.savedStops.length > 0) refreshSavedStopsLiveEtas(true);
         else if (state.activeTab === 'nearby' && state.userLocation) updateNearbyCardEtasInDom();
       }, 20000);
 

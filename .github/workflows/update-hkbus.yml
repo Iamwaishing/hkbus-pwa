@@ -37,7 +37,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          fetch-depth: 2
+          fetch-depth: 0
 
       - name: Determine whether to rebuild static data
         id: check
@@ -107,15 +107,18 @@ jobs:
         shell: bash
         run: |
           mkdir -p _site
-          APP_VER="$(TZ=Asia/Hong_Kong date +%Y%m%d-%H%M)-${GITHUB_SHA::7}"
-          BUILT_AT="$(TZ=Asia/Hong_Kong date -Iseconds)"
-          cp index.html _site/index.html
-          sed -i "s/__APP_VERSION__/${APP_VER}/g" _site/index.html
-          cat > _site/version.json <<EOF
-          {"version":"${APP_VER}","builtAt":"${BUILT_AT}"}
-          EOF
+          APP_VERSION_BASE="1.0"
+          UI_COMMIT_BASE=3
+          UI_COMMITS="$(git rev-list --count HEAD -- index.html)"
+          PATCH_NUM=$((UI_COMMITS - UI_COMMIT_BASE))
+          if [ "$PATCH_NUM" -lt 0 ]; then PATCH_NUM=0; fi
+          APP_VER="v${APP_VERSION_BASE}.${PATCH_NUM}"
+          BUILT_AT="$(TZ=UTC0 git log -1 --format=%cd --date=format-local:%Y-%m-%dT%H:%M:%SZ -- index.html)"
+          if [ -z "$BUILT_AT" ]; then BUILT_AT="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"; fi
+          sed -e "s|__APP_VERSION__|${APP_VER}|g" -e "s|__APP_BUILT_AT__|${BUILT_AT}|g" index.html > _site/index.html
+          printf '{"version":"%s","builtAt":"%s"}\n' "$APP_VER" "$BUILT_AT" > _site/version.json
           touch _site/.nojekyll
-          echo "Stamped HKBus build version: ${APP_VER}"
+          echo "Stamped HKBus PWA version: ${APP_VER} (${BUILT_AT}, index.html commits=${UI_COMMITS})"
 
       - name: Setup GitHub Pages
         uses: actions/configure-pages@v5

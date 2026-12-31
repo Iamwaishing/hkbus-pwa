@@ -1249,12 +1249,25 @@ def build_variant_label(dir_obj, main_dir, svc_type):
 
 
 def extract_search_keywords(directions):
-    """Compact bilingual keyword string (termini + sampled key stops) for instant text search."""
+    """Compact bilingual intermediate-stop keywords (deduplicated against termini already in summary)."""
     tokens = []
     seen = set()
 
+    # Pre-seed with termini already stored in oTc/oEn/dTc/dEn/iTc/iEn/iOTc/iOEn
+    for d in directions:
+        if d.get("isVariant"):
+            continue
+        for fld in ("origTc", "destTc", "origEn", "destEn"):
+            v = str(d.get(fld) or "").strip().lower()
+            if v:
+                seen.add(v)
+
     def add(txt):
         s = str(txt or "").strip()
+        if not s:
+            return
+        # Drop verbose street suffix after comma to keep summary lean
+        s = re.split(r"[,，]", s, maxsplit=1)[0].strip()
         if not s:
             return
         low = s.lower()
@@ -1266,20 +1279,16 @@ def extract_search_keywords(directions):
     for d in directions:
         if d.get("isVariant"):
             continue
-        add(d.get("origTc"))
-        add(d.get("destTc"))
-        add(d.get("origEn"))
-        add(d.get("destEn"))
         stops = d.get("stops") or []
         if len(stops) > 2:
-            # Sample up to 8 evenly spaced intermediate stops so landmarks (紅隧, 旺角, 機場, etc.) match
-            step = max(1, len(stops) // 8)
+            # Sample up to 6 evenly spaced intermediate stops so landmarks (紅隧, 旺角, 機場, etc.) match
+            step = max(1, len(stops) // 6)
             for idx in range(1, len(stops) - 1, step):
                 add(stops[idx]["nameTc"])
-                if len(tokens) < 28:
+                if len(tokens) < 18:
                     add(stops[idx]["nameEn"])
 
-    return " ".join(tokens)[:420]
+    return " ".join(tokens)[:220]
 
 
 def main():
@@ -1649,9 +1658,10 @@ def main():
             "kw": extract_search_keywords(dirs),
         })
 
-        # Populate stop index & reverse stop->routes map (main directions + variants)
+        # Populate stop index & reverse stop->routes map (main directions for Nearby & Same-Stop Board)
         for d_idx, d in enumerate(dirs):
-            # Prioritize main routes in nearby/same-stop board, still include unique variants
+            if d.get("isVariant"):
+                continue
             for st in d["stops"]:
                 if st.get("kmbId"):
                     sk = f"kmb-{st['kmbId']}"
@@ -1663,8 +1673,6 @@ def main():
                             st["pole"],
                             round(st["lat"], 5),
                             round(st["lng"], 5),
-                            "KMB",
-                            st["kmbId"],
                         ]
                     dedup_key = (sk, r["id"], d_idx, st["kmbSeq"])
                     if dedup_key not in seen_stop_route:
@@ -1675,8 +1683,7 @@ def main():
                             st["kmbSeq"],
                             d.get("serviceType", "1"),
                             d.get("kmbDir") or "O",
-                            st["id"],
-                            1 if d.get("isVariant") else 0,
+                            "" if st["id"] == sk else st["id"],
                         ])
 
                 if st.get("ctbId"):
@@ -1689,8 +1696,6 @@ def main():
                             st["pole"],
                             round(st["lat"], 5),
                             round(st["lng"], 5),
-                            "CTB",
-                            st["ctbId"],
                         ]
                     dedup_key = (sk, r["id"], d_idx, st["ctbSeq"])
                     if dedup_key not in seen_stop_route:
@@ -1701,8 +1706,7 @@ def main():
                             st["ctbSeq"],
                             "1",
                             d.get("ctbDir") or "O",
-                            st["id"],
-                            1 if d.get("isVariant") else 0,
+                            "" if st["id"] == sk else st["id"],
                         ])
 
     stops_compact = list(stops_registry.values())
