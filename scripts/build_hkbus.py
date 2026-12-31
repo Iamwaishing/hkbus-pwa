@@ -777,6 +777,8 @@ def build_ctb_stop_objs(seq_stops, stops_by_id):
         st = stops_by_id.get(sid)
         if not st:
             continue
+        if out and out[-1]["ctbId"] == sid:
+            continue
         out.append({
             "id": f"ctb-{sid}",
             "kmbId": None,
@@ -1138,6 +1140,73 @@ def match_td_rseq(
     return best_td, best_rseq, path, (rseq_stops.get((best_td["routeId"], best_rseq)) if best_td and best_rseq else None)
 
 
+def slice_csdi_path_to_stops(path, stops):
+    """
+    Trim a CSDI road polyline to the sub-segment matching stops[0]..stops[-1].
+    Fixes split CTB circular half-loops (which inherit the full round-trip CSDI loop)
+    and short-working variants (which inherit the full main-route CSDI polyline).
+    """
+    if not path or len(path) < 4 or not stops or len(stops) < 2:
+        return path
+    s0 = (stops[0]["lat"], stops[0]["lng"])
+    s1 = (stops[-1]["lat"], stops[-1]["lng"])
+    orig_ds = haversine_m(path[0][0], path[0][1], s0[0], s0[1])
+    orig_de = haversine_m(path[-1][0], path[-1][1], s1[0], s1[1])
+    if max(orig_ds, orig_de) <= 500.0:
+        return path
+
+    n = len(path)
+    d_start = [haversine_m(p[0], p[1], s0[0], s0[1]) for p in path]
+    d_end = [haversine_m(p[0], p[1], s1[0], s1[1]) for p in path]
+
+    # Collect local-minimum candidate indices near stops[0] and stops[-1]
+    def _cand_indices(dists):
+        cands = []
+        for i in range(n):
+            if dists[i] > 850.0:
+                continue
+            prev_d = dists[i - 1] if i > 0 else 1e9
+            next_d = dists[i + 1] if i + 1 < n else 1e9
+            if dists[i] <= prev_d and dists[i] <= next_d:
+                cands.append(i)
+        if not cands:
+            best_i = min(range(n), key=lambda k: dists[k])
+            if dists[best_i] <= 850.0:
+                cands.append(best_i)
+        return cands
+
+    start_cands = _cand_indices(d_start)
+    end_cands = _cand_indices(d_end)
+    if not start_cands or not end_cands:
+        return path
+
+    mid_st = stops[len(stops) // 2]
+    sm = (mid_st["lat"], mid_st["lng"])
+
+    best_pair = None
+    best_score = 1e18
+    for i in start_cands:
+        for j in end_cands:
+            if j <= i:
+                continue
+            # Also prefer slice that passes near the midpoint stop (guards double-passing loops)
+            mid_d = min(haversine_m(path[k][0], path[k][1], sm[0], sm[1]) for k in range(i, j + 1))
+            sc = d_start[i] + d_end[j] + 0.35 * mid_d
+            if sc < best_score:
+                best_score = sc
+                best_pair = (i, j)
+
+    if best_pair is None:
+        return path
+    bi, bj = best_pair
+    new_ds, new_de = d_start[bi], d_end[bj]
+    if (new_ds + new_de) + 300.0 < (orig_ds + orig_de) and max(new_ds, new_de) <= 850.0:
+        sliced = path[bi : bj + 1]
+        if len(sliced) >= 2:
+            return sliced
+    return path
+
+
 def enrich_stops_fares_and_offsets(stops, td_rec, rseq, fares_by_rseq, gtfs_seq_stops):
     """Attach per-stop section fares, two-way section fare flags, and cumulative offsetMins."""
     if not stops:
@@ -1149,37 +1218,19 @@ def enrich_stops_fares_and_offsets(stops, td_rec, rseq, fares_by_rseq, gtfs_seq_
 
     if fare_map:
         if gtfs_seq_stops and len(gtfs_seq_stops) >= 2:
-            # Match each stop monotonically first (prevents circular return stops matching outbound side)
-            last_g_idx = -1
-            for idx, st in enumerate(stops):
-                if idx == len(stops) - 1:
-                    st["fare"] = 0.0
-                    continue
-                best_seq = None
-                best_g_idx = -1
-                best_d = 220.0
-                for g_i in range(max(0, last_g_idx), len(gtfs_seq_stops)):
-                    gseq, glat, glng = gtfs_seq_stops[g_i]
-                    d = haversine_m(st["lat"], st["lng"], glat, glng)
-                    if d < best_d:
-                        best_d = d
-                        best_seq = gseq
-                        best_g_idx = g_i
-                if best_seq is None:
-                    for g_i, (gseq, glat, glng) in enumerate(gtfs_seq_stops):
-                        d = haversine_m(st["lat"], st["lng"], glat, glng)
-                        if d < best_d:
-                            best_d = d
-                            best_seq = gseq
-                            best_g_idx = g_i
-                if best_g_idx != -1:
-                    last_g_idx = max(last_g_idx, best_g_idx)
-                if best_seq is not None and best_seq in fare_map:
-                    mx, mn = fare_map[best_seq]
-                    st["fare"] = mx
+            # Optimal monotonic DP alignment prevents circular routes from jumping ahead
+            # to closer opposite-side return-leg stops (which corrupted section fares).
+            boarding_stops = stops[:-1]
+            pairs = align_gtfs_to_ctb_pairs(gtfs_seq_stops, boarding_stops, max_dist_m=220.0)
+            stops[-1]["fare"] = 0.0
+            for g_i, s_i in pairs:
+                gseq = gtfs_seq_stops[g_i][0]
+                if gseq in fare_map:
+                    mx, mn = fare_map[gseq]
+                    stops[s_i]["fare"] = mx
                     if mn > 0 and mn < mx - 0.05:
-                        st["twoWay"] = True
-                        st["minFare"] = mn
+                        stops[s_i]["twoWay"] = True
+                        stops[s_i]["minFare"] = mn
         else:
             # Direct sequence index match
             for idx, st in enumerate(stops):
@@ -1556,6 +1607,9 @@ def build_variant_label(dir_obj, main_dir, svc_type, td_rec=None):
         _, _, o_n_tc, o_n_en = _split_td_note(td_rec.get("origTc", ""), td_rec.get("origEn", ""))
         note_tc = d_n_tc or o_n_tc
         note_en = d_n_en or o_n_en
+    if note_tc in ("特別班次", "特別", "特別線"):
+        note_tc = ""
+        note_en = ""
 
     same_first_stop = (
         dir_obj.get("stops")
@@ -1927,7 +1981,7 @@ def main():
             sched = pre_sched if pre_sched else (schedules_by_rseq.get((td_rec["routeId"], td_rseq)) if (td_rec and td_rseq) else None)
             d["schedule"] = sched or {}
             if path and len(path) >= 2:
-                d["path"] = path
+                d["path"] = slice_csdi_path_to_stops(path, d["stops"])
                 route_has_wp = True
             else:
                 d["path"] = []
@@ -2039,6 +2093,26 @@ def main():
                     if ke["svc"] == "1" or (ce["stops"] and len(ctb_covered[idx_c]) / len(ce["stops"]) >= 0.65):
                         used_ctb.add(idx_c)
                     merged_stops = merge_joint_stops(ke["stops"], ce["stops"], precomputed_mapping=mapping)
+                    # Circular joint routes (e.g. 110) may be 1 KMB circular dir paired with 2 CTB bounds (O + I):
+                    # attach per-stop ctbId/ctbSeq/ctbDir from the opposite CTB bound for unmatched legs.
+                    unmatched_idxs = [i for i, st in enumerate(merged_stops) if not st.get("ctbId")]
+                    if len(unmatched_idxs) >= 3 and len(c_entries) >= 2:
+                        unmatched_kmb = [merged_stops[i] for i in unmatched_idxs]
+                        for idx_c2, ce2 in enumerate(c_entries):
+                            if idx_c2 == idx_c:
+                                continue
+                            m2 = align_kmb_to_ctb(unmatched_kmb, ce2["stops"])
+                            if len(m2) >= 3 and len(m2) / len(unmatched_kmb) >= 0.55:
+                                for u_pos, c2_idx in m2.items():
+                                    orig_i = unmatched_idxs[u_pos]
+                                    cs2 = ce2["stops"][c2_idx]
+                                    merged_stops[orig_i]["ctbId"] = cs2["ctbId"]
+                                    merged_stops[orig_i]["ctbSeq"] = cs2["ctbSeq"]
+                                    merged_stops[orig_i]["ctbDir"] = ce2["bound"]
+                                ctb_covered[idx_c2].update(m2.values())
+                                if ke["svc"] == "1":
+                                    used_ctb.add(idx_c2)
+                                break
                     raw_dirs.append({
                         "dirId": dir_id,
                         "serviceType": ke["svc"],
@@ -2205,7 +2279,7 @@ def main():
                             d_idx,
                             st["ctbSeq"],
                             "1",
-                            d.get("ctbDir") or "O",
+                            st.get("ctbDir") or d.get("ctbDir") or "O",
                             "" if st["id"] == sk else st["id"],
                         ])
 

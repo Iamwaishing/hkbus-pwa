@@ -1751,7 +1751,9 @@
       routeLoadError: false,
       directionIdx: 0,
       selectedStopId: null,
+      selectedStopIdx: -1,
       alightingStopId: null,
+      alightingStopIdx: -1,
       pickingDestination: false,
       selectedJourneyDepIdx: 0,
       userManuallySelectedStop: false,
@@ -1924,24 +1926,42 @@
     function getRouteById(routeId) { return state.routeDetailsCache[routeId] || null; }
     function getRouteSummaryById(routeId) { return state.routeSummaryById.get(routeId) || null; }
 
-    function findNearestStop(stops, refPt = null) {
-      if (!Array.isArray(stops) || stops.length === 0) return null;
-      const pt = refPt || state.userLocation;
-      if (!pt) return stops[0];
-      let best = stops[0], minDist = Infinity;
-      for (const st of stops) {
-        if (typeof st.lat !== 'number' || typeof st.lng !== 'number') continue;
-        const d = haversineM(pt.lat, pt.lng, st.lat, st.lng);
-        if (d < minDist) { minDist = d; best = st; }
-      }
-      return best;
+    function getStopSeq(stop) {
+      if (!stop) return 0;
+      return Number(stop.kmbSeq || stop.ctbSeq || 0) || 0;
     }
 
-    function centerSelectedStopInList(stopId, smooth = true) {
-      if (!stopId) return;
+    function findNearestStopIdx(stops, refPt = null) {
+      if (!Array.isArray(stops) || stops.length === 0) return -1;
+      const pt = refPt || state.userLocation;
+      if (!pt) return 0;
+      let bestIdx = 0, minDist = Infinity;
+      for (let i = 0; i < stops.length; i++) {
+        const st = stops[i];
+        if (typeof st.lat !== 'number' || typeof st.lng !== 'number') continue;
+        const d = haversineM(pt.lat, pt.lng, st.lat, st.lng);
+        if (d < minDist) { minDist = d; bestIdx = i; }
+      }
+      return bestIdx;
+    }
+
+    function getSelectedStopEntry(dir) {
+      const stops = (dir && Array.isArray(dir.stops)) ? dir.stops : [];
+      if (state.selectedStopIdx >= 0 && state.selectedStopIdx < stops.length) {
+        return { idx: state.selectedStopIdx, stop: stops[state.selectedStopIdx] };
+      }
+      if (state.selectedStopId) {
+        const idx = stops.findIndex(s => s.id === state.selectedStopId);
+        if (idx >= 0) return { idx, stop: stops[idx] };
+      }
+      return { idx: -1, stop: null };
+    }
+
+    function centerSelectedStopInList(stopIdxOrId, smooth = true) {
+      if (stopIdxOrId === null || stopIdxOrId === undefined || stopIdxOrId === -1) return;
       const doScroll = () => {
         const container = document.querySelector('#panel-content [data-scroll-area]');
-        const card = document.getElementById(`stop-card-${stopId}`);
+        const card = document.getElementById(`stop-card-${stopIdxOrId}`);
         if (!container || !card) return;
         const cRect = container.getBoundingClientRect();
         const elRect = card.getBoundingClientRect();
@@ -2189,20 +2209,42 @@
       return matched;
     }
 
-    function makeEtaCacheKey(routeId, dirIdx, stopId) {
-      return `${routeId}__${dirIdx}__${stopId}`;
+    function makeEtaCacheKey(routeId, dirIdx, stopId, stopSeq = 0) {
+      const s = Number(stopSeq) || 0;
+      return s > 0 ? `${routeId}__${dirIdx}__${stopId}__${s}` : `${routeId}__${dirIdx}__${stopId}`;
     }
 
     function normCtbDestTc(s) {
       return String(s || '')
+        .replace(/砲/g, '炮')
+        .replace(/臺/g, '台')
+        .replace(/峯/g, '峰')
+        .replace(/滙/g, '匯')
+        .replace(/邨/g, '村')
+        .replace(/[\(（]\s*循環線\s*[\)）]/g, '')
         .replace(/[\s\(\)（）\-\.\·／/]/g, '')
         .replace(/(?:巴士總站|公共運輸交匯處|交通交匯處|總站)$/, '');
+    }
+
+    function destMatchScore(ed, target) {
+      if (!ed || !target) return 0;
+      if (ed === target) return 1000 + target.length;
+      if (ed.includes(target) || target.includes(ed)) return Math.min(ed.length, target.length);
+      return 0;
+    }
+
+    function dirsShareTerminus(dirA, dirB) {
+      const sa = dirA && Array.isArray(dirA.stops) && dirA.stops.length > 0 ? dirA.stops[dirA.stops.length - 1] : null;
+      const sb = dirB && Array.isArray(dirB.stops) && dirB.stops.length > 0 ? dirB.stops[dirB.stops.length - 1] : null;
+      if (!sa || !sb) return false;
+      if (sa.id === sb.id) return true;
+      return haversineM(sa.lat, sa.lng, sb.lat, sb.lng) < 150;
     }
 
     function filterCtbByVariantDest(matched, routeId, dirIdx) {
       if (!matched || matched.length === 0) return matched;
       const route = getRouteById(routeId);
-      if (!route || route.op !== 'CTB' || !Array.isArray(route.directions) || route.directions.length < 2) return matched;
+      if (!route || (route.op !== 'CTB' && route.op !== 'JOINT') || !Array.isArray(route.directions) || route.directions.length < 2) return matched;
       const curDir = route.directions[dirIdx];
       if (!curDir) return matched;
       const curDest = normCtbDestTc(curDir.destTc);
@@ -2213,6 +2255,7 @@
         if (i === dirIdx) continue;
         const d = route.directions[i];
         if (d.dirId !== curDir.dirId) continue;
+        if (dirsShareTerminus(curDir, d)) continue; // Same physical terminus (e.g. 置富 vs 置富花園)
         const dn = normCtbDestTc(d.destTc);
         if (dn && dn !== curDest && !otherDests.includes(dn)) otherDests.push(dn);
       }
@@ -2221,9 +2264,13 @@
       return matched.filter(it => {
         const ed = normCtbDestTc(it.dest_tc);
         if (!ed) return true;
-        if (ed === curDest || ed.includes(curDest) || curDest.includes(ed)) return true;
-        const matchesOther = otherDests.some(od => ed === od || ed.includes(od) || od.includes(ed));
-        return !matchesOther;
+        const curScore = destMatchScore(ed, curDest);
+        let bestOther = 0;
+        for (const od of otherDests) {
+          const sc = destMatchScore(ed, od);
+          if (sc > bestOther) bestOther = sc;
+        }
+        return curScore >= bestOther;
       });
     }
 
@@ -2232,7 +2279,8 @@
      * Automatically handles KMB, LWB, CTB, and Jointly Operated (KMB/LWB + CTB) routes.
      */
     async function fetchStopLiveEta({ routeId, dirIdx, stopId, routeNum, op, ops, serviceType, kmbId, kmbDir, kmbSeq, ctbId, ctbDir, ctbSeq, force = false, useWholeKmbStop = false }) {
-      const key = makeEtaCacheKey(routeId, dirIdx, stopId);
+      const seqKey = Number(kmbSeq || ctbSeq || 0) || 0;
+      const key = makeEtaCacheKey(routeId, dirIdx, stopId, seqKey);
       const existing = state.stopEtaCache[key];
       if (!force && existing && !existing.loading && (Date.now() - existing.fetchedAt) < HK_CONFIG.etaCacheMs) {
         return existing;
@@ -2320,8 +2368,8 @@
       }
     }
 
-    function getLiveEtaEntry(routeId, dirIdx, stopId) {
-      return state.stopEtaCache[makeEtaCacheKey(routeId, dirIdx, stopId)] || null;
+    function getLiveEtaEntry(routeId, dirIdx, stopId, stopSeq = 0) {
+      return state.stopEtaCache[makeEtaCacheKey(routeId, dirIdx, stopId, stopSeq)] || null;
     }
 
     function recomputeEtaMins(dep) {
@@ -2456,7 +2504,7 @@
     }
 
     function getNearbyItemSortTier(it) {
-      const entry = getLiveEtaEntry(it.routeId, it.dirIdx, it.stopId);
+      const entry = getLiveEtaEntry(it.routeId, it.dirIdx, it.stopId, it.kmbSeq || it.ctbSeq);
       if (!entry || (entry.loading && entry.etas.length === 0)) return 1; // Still loading / unfetched
       const hasUpcoming = Array.isArray(entry.etas) && entry.etas.some(d => d && d.arrivalDate);
       return hasUpcoming ? 0 : 2; // 0 = active upcoming bus, 2 = no bus / past service hours
@@ -2503,7 +2551,7 @@
     }
 
     function renderNearbyItemEtaHtml(it) {
-      const entry = getLiveEtaEntry(it.routeId, it.dirIdx, it.stopId);
+      const entry = getLiveEtaEntry(it.routeId, it.dirIdx, it.stopId, it.kmbSeq || it.ctbSeq);
       if (!entry || (entry.loading && entry.etas.length === 0)) {
         return `<span class="text-[11px] font-semibold text-slate-400 animate-pulse">${escapeHtml(t('eta_loading'))}</span>`;
       }
@@ -2577,7 +2625,7 @@
       }
 
       // If pushing out-of-service routes down pulled unfetched routes into the top viewport, fetch them too
-      const unfetchedTop = items.slice(0, 14).filter(it => !getLiveEtaEntry(it.routeId, it.dirIdx, it.stopId));
+      const unfetchedTop = items.slice(0, 14).filter(it => !getLiveEtaEntry(it.routeId, it.dirIdx, it.stopId, it.kmbSeq || it.ctbSeq));
       if (unfetchedTop.length > 0) {
         fetchEtasForNearbyItems(unfetchedTop.slice(0, 10), false);
       }
@@ -2597,7 +2645,7 @@
           const k = e.target.getAttribute('data-nearby-key');
           const it = byKey.get(k);
           if (it) {
-            const cached = getLiveEtaEntry(it.routeId, it.dirIdx, it.stopId);
+            const cached = getLiveEtaEntry(it.routeId, it.dirIdx, it.stopId, it.kmbSeq || it.ctbSeq);
             if (!cached || (!cached.loading && (Date.now() - cached.fetchedAt) >= HK_CONFIG.etaCacheMs)) {
               toLoad.push(it);
             }
@@ -2613,12 +2661,25 @@
     /**
      * 11. SAVED STOPS LIVE ETA AUTO-PREFETCH & SEAMLESS SWIPE-TO-DELETE
      */
-    function makeBookmarkKey(routeId, dirIdx, stopId) { return `${routeId}__${dirIdx}__${stopId}`; }
-    function isStopSaved(routeId, dirIdx, stopId) { return state.savedStops.some(s => s.key === makeBookmarkKey(routeId, dirIdx, stopId)); }
+    function makeBookmarkKey(routeId, dirIdx, stopId, stopIdx = -1, dir = null) {
+      if (stopIdx >= 0 && dir && Array.isArray(dir.stops) && dir.stops[stopIdx]) {
+        const firstIdx = dir.stops.findIndex(s => s.id === stopId);
+        if (firstIdx >= 0 && stopIdx > firstIdx) {
+          const seq = getStopSeq(dir.stops[stopIdx]) || (stopIdx + 1);
+          return `${routeId}__${dirIdx}__${stopId}__${seq}`;
+        }
+      }
+      return `${routeId}__${dirIdx}__${stopId}`;
+    }
+    function isStopSaved(routeId, dirIdx, stopId, stopIdx = -1, dir = null) {
+      return state.savedStops.some(s => s.key === makeBookmarkKey(routeId, dirIdx, stopId, stopIdx, dir));
+    }
 
-    function toggleSaveStop(routeId, dirIdx, stopId, event) {
+    function toggleSaveStop(routeId, dirIdx, stopId, event, stopIdx = -1) {
       if (event) event.stopPropagation();
-      const key = makeBookmarkKey(routeId, dirIdx, stopId);
+      const route = getRouteById(routeId);
+      const dir = route && route.directions[dirIdx];
+      const key = makeBookmarkKey(routeId, dirIdx, stopId, stopIdx, dir);
       const idx = state.savedStops.findIndex(s => s.key === key);
 
       if (idx >= 0) {
@@ -2626,9 +2687,7 @@
         saveBookmarks();
         showToast(t('toast_unsaved'));
       } else {
-        const route = getRouteById(routeId);
-        const dir = route && route.directions[dirIdx];
-        const stop = dir && dir.stops.find(s => s.id === stopId);
+        const stop = dir && ((stopIdx >= 0 && dir.stops[stopIdx]) ? dir.stops[stopIdx] : dir.stops.find(s => s.id === stopId));
         if (!route || !dir || !stop) return;
         state.savedStops.unshift({
           key, routeId, dirIdx, stopId,
@@ -2638,7 +2697,7 @@
           stopNameTc: stop.nameTc, stopNameEn: stop.nameEn, pole: stop.pole || '',
           serviceType: dir.serviceType || '1',
           kmbId: stop.kmbId || null, kmbDir: dir.kmbDir || null, kmbSeq: stop.kmbSeq || null,
-          ctbId: stop.ctbId || null, ctbDir: dir.ctbDir || null, ctbSeq: stop.ctbSeq || null
+          ctbId: stop.ctbId || null, ctbDir: stop.ctbDir || dir.ctbDir || null, ctbSeq: stop.ctbSeq || null
         });
         saveBookmarks();
         showToast(t('toast_saved'));
@@ -2777,7 +2836,7 @@
     let map = null;
     let routeLayerGroup = null;
     let userLocLayer = null;
-    let stopMarkersById = {};
+    let stopMarkersByIdx = {};
 
     function ensureMapInitialized() {
       if (map || typeof L === 'undefined') return;
@@ -2801,8 +2860,10 @@
         return { bIdx: -1, aIdx: -1, hasJourney: false, rideMins: 0 };
       }
       const stops = dir.stops;
-      const bIdx = stops.findIndex(s => s.id === state.selectedStopId);
-      const aIdx = state.alightingStopId ? stops.findIndex(s => s.id === state.alightingStopId) : -1;
+      const bIdx = getSelectedStopEntry(dir).idx;
+      const aIdx = (state.alightingStopIdx >= 0 && state.alightingStopIdx < stops.length)
+        ? state.alightingStopIdx
+        : (state.alightingStopId ? stops.findIndex((s, i) => i > bIdx && s.id === state.alightingStopId) : -1);
       const hasJourney = bIdx >= 0 && aIdx > bIdx;
       let rideMins = 0;
       if (hasJourney) {
@@ -2827,7 +2888,7 @@
       if (!map || !routeLayerGroup) return;
 
       routeLayerGroup.clearLayers();
-      stopMarkersById = {};
+      stopMarkersByIdx = {};
 
       const dir = route.directions[dirIdx] || route.directions[0];
       if (!dir || !dir.stops || dir.stops.length === 0) return;
@@ -2837,6 +2898,7 @@
       const polyCoords = hasCsdiPath ? dir.path : stopCoords;
       const lineColor = route.op === 'CTB' ? '#EAB308' : (route.color || '#DC2626');
       const { bIdx, aIdx, hasJourney } = getActiveJourneyContext(dir);
+      const selIdx = getSelectedStopEntry(dir).idx;
 
       if (hasJourney) {
         L.polyline(polyCoords, { color: '#94a3b8', weight: 5, opacity: 0.42 }).addTo(routeLayerGroup);
@@ -2858,7 +2920,7 @@
       }
 
       dir.stops.forEach((stop, idx) => {
-        const isSelected = stop.id === state.selectedStopId;
+        const isSelected = idx === selIdx;
         const isAlight = hasJourney && idx === aIdx;
         const isEnd = idx === 0 || idx === dir.stops.length - 1;
         const isOutsideRide = hasJourney && (idx < bIdx || idx > aIdx);
@@ -2884,7 +2946,7 @@
         const icon = L.divIcon({ html: iconHtml, className: '', iconSize: [size, size], iconAnchor: [size / 2, size / 2] });
         const marker = L.marker([stop.lat, stop.lng], { icon, zIndexOffset: zOffset })
           .addTo(routeLayerGroup)
-          .on('click', () => selectStop(stop.id, true));
+          .on('click', () => selectStopByIdx(idx, true));
 
         let tipPrefix = `${idx + 1}. `;
         if (isSelected && (hasJourney || state.pickingDestination)) tipPrefix = `[${t('journey_board_tag')}] `;
@@ -2893,7 +2955,7 @@
         marker.bindTooltip(`${tipPrefix}${locText(stop.nameTc, stop.nameEn)}`, {
           direction: 'top', offset: [0, -8], className: 'glass-tooltip'
         });
-        stopMarkersById[stop.id] = marker;
+        stopMarkersByIdx[idx] = marker;
       });
 
       renderUserLocationMarker();
@@ -2915,12 +2977,13 @@
       userLocLayer = L.marker([state.userLocation.lat, state.userLocation.lng], { icon, zIndexOffset: 500 }).addTo(map);
     }
 
-    function flyToStop(stop) {
+    function flyToStop(stop, stopIdx = -1) {
       if (!map || !stop) return;
       const route = getRouteById(state.activeRouteId);
       if (route) renderRouteOnMap(route, state.directionIdx, false);
       map.flyTo([stop.lat, stop.lng], Math.max(map.getZoom(), 16), { duration: 0.45 });
-      const marker = stopMarkersById[stop.id];
+      const idx = stopIdx >= 0 ? stopIdx : state.selectedStopIdx;
+      const marker = stopMarkersByIdx[idx];
       if (marker) setTimeout(() => marker.openTooltip(), 200);
     }
 
@@ -2932,15 +2995,14 @@
     function updateMapStatusPill(dir) {
       const pill = document.getElementById('map-status-pill');
       if (!pill) return;
-      if (!dir || !state.selectedStopId) { pill.classList.add('hidden'); return; }
+      const { stop } = getSelectedStopEntry(dir);
+      if (!dir || !stop) { pill.classList.add('hidden'); return; }
       const { bIdx, aIdx, hasJourney, rideMins } = getActiveJourneyContext(dir);
       if (hasJourney) {
         pill.textContent = t('journey_map_pill').replace('{n}', aIdx - bIdx).replace('{m}', rideMins);
         pill.classList.remove('hidden');
         return;
       }
-      const stop = (dir.stops || []).find(s => s.id === state.selectedStopId);
-      if (!stop) { pill.classList.add('hidden'); return; }
       const sName = locText(stop.nameTc, stop.nameEn);
       if (state.pickingDestination) {
         pill.textContent = t('journey_map_picking').replace('{stop}', sName);
@@ -2962,9 +3024,9 @@
       return 'wk';
     }
 
-    function openTimetableModal(routeId, dirIdx, stopId, event) {
+    function openTimetableModal(routeId, dirIdx, stopId, event, stopIdx = -1) {
       if (event) event.stopPropagation();
-      state.timetableModal = { open: true, routeId, dirIdx, stopId, dayTab: getDefaultHkDayTab() };
+      state.timetableModal = { open: true, routeId, dirIdx, stopId, stopIdx, dayTab: getDefaultHkDayTab() };
       renderTimetableModal();
       const m = document.getElementById('timetable-modal');
       if (m) m.classList.remove('hidden');
@@ -2990,10 +3052,10 @@
     function renderTimetableModal() {
       const sheet = document.getElementById('timetable-sheet');
       if (!sheet || !state.timetableModal.open) return;
-      const { routeId, dirIdx, stopId, dayTab } = state.timetableModal;
+      const { routeId, dirIdx, stopId, stopIdx, dayTab } = state.timetableModal;
       const route = getRouteById(routeId);
       const dir = route && route.directions[dirIdx];
-      const stop = dir && dir.stops.find(s => s.id === stopId);
+      const stop = dir && ((stopIdx >= 0 && dir.stops[stopIdx]) ? dir.stops[stopIdx] : dir.stops.find(s => s.id === stopId));
       if (!route || !dir) return;
 
       const hk = getHkTimeParts(new Date());
@@ -3178,9 +3240,9 @@
       if (m) m.classList.add('hidden');
     }
 
-    function jumpFromStopBoard(routeId, dirIdx, stopId) {
+    function jumpFromStopBoard(routeId, dirIdx, stopId, stopSeq = 0) {
       closeStopBoardModal();
-      openRoute(routeId, dirIdx, stopId, true);
+      openRoute(routeId, dirIdx, stopId, true, stopSeq);
     }
 
     function renderStopBoardModal() {
@@ -3210,7 +3272,7 @@
           const etaHtml = renderNearbyItemEtaHtml(it);
           const isCurrent = it.routeId === state.activeRouteId && it.dirIdx === state.directionIdx;
           return `
-            <button type="button" onclick="jumpFromStopBoard('${escapeHtml(it.routeId)}', ${it.dirIdx}, '${escapeHtml(it.stopId)}')"
+            <button type="button" onclick="jumpFromStopBoard('${escapeHtml(it.routeId)}', ${it.dirIdx}, '${escapeHtml(it.stopId)}', ${Number(it.kmbSeq || it.ctbSeq || 0)})"
                     class="theme-card theme-card-interactive w-full text-left p-3 rounded-2xl border mb-2 flex items-center gap-3 active:scale-[0.99] transition ${isCurrent ? 'accent-border-strong ring-1 ring-[var(--accent-ring)]' : ''}">
               ${renderRouteBadgeHtml(s.n, s.op, s.ops, s.c, s.tc, 'min-w-[50px] h-10 text-sm')}
               <div class="min-w-0 flex-1">
@@ -3552,13 +3614,15 @@
       const route = getRouteById(state.activeRouteId);
       const dir = route && (route.directions[state.directionIdx] || route.directions[0]);
       if (!dir || !dir.stops || dir.stops.length === 0) return;
-      const nearest = findNearestStop(dir.stops);
-      if (!nearest) return;
-      const changed = nearest.id !== state.selectedStopId;
+      const nearestIdx = findNearestStopIdx(dir.stops);
+      if (nearestIdx < 0) return;
+      const nearest = dir.stops[nearestIdx];
+      const changed = nearestIdx !== state.selectedStopIdx || nearest.id !== state.selectedStopId;
+      state.selectedStopIdx = nearestIdx;
       state.selectedStopId = nearest.id;
       if (changed) {
         renderPanel({ preserveScroll: false });
-        centerSelectedStopInList(nearest.id, true);
+        centerSelectedStopInList(nearestIdx, true);
         fetchActiveStopLiveEta(false);
       }
       if (map) {
@@ -3568,10 +3632,10 @@
     }
 
     async function fetchActiveStopLiveEta(force = false) {
-      if (!state.activeRouteId || !state.selectedStopId) return;
+      if (!state.activeRouteId) return;
       const route = getRouteById(state.activeRouteId);
       const dir = route && (route.directions[state.directionIdx] || route.directions[0]);
-      const stop = dir && dir.stops.find(s => s.id === state.selectedStopId);
+      const { stop } = getSelectedStopEntry(dir);
       if (!route || !dir || !stop) return;
 
       await fetchStopLiveEta({
@@ -3579,7 +3643,7 @@
         routeNum: route.number, op: route.op, ops: route.ops,
         serviceType: dir.serviceType || '1',
         kmbId: stop.kmbId, kmbDir: dir.kmbDir, kmbSeq: stop.kmbSeq,
-        ctbId: stop.ctbId, ctbDir: dir.ctbDir, ctbSeq: stop.ctbSeq,
+        ctbId: stop.ctbId, ctbDir: stop.ctbDir || dir.ctbDir, ctbSeq: stop.ctbSeq,
         force
       });
 
@@ -3601,12 +3665,13 @@
       if (state.livePollTimer) { clearInterval(state.livePollTimer); state.livePollTimer = null; }
     }
 
-    async function openRoute(routeId, dirIdx = 0, targetStopId = null, isManualTarget = !!targetStopId) {
+    async function openRoute(routeId, dirIdx = 0, targetStopId = null, isManualTarget = !!targetStopId, targetSeq = 0) {
       closeAllSwipes();
       recordRecentRoute(routeId);
       state.activeRouteId = routeId;
       state.directionIdx = dirIdx;
       state.selectedStopId = targetStopId;
+      state.selectedStopIdx = -1;
       resetJourneyState();
       state.userManuallySelectedStop = !!isManualTarget;
       state.routeLoadError = false;
@@ -3636,23 +3701,32 @@
       state.directionIdx = safeDirIdx;
       const dir = route.directions[safeDirIdx];
 
-      if (!state.selectedStopId && dir && dir.stops && dir.stops.length > 0) {
-        const nearest = findNearestStop(dir.stops);
-        state.selectedStopId = nearest ? nearest.id : dir.stops[0].id;
+      if (dir && dir.stops && dir.stops.length > 0) {
+        let resolvedIdx = -1;
+        if (targetStopId) {
+          const tSeq = Number(targetSeq) || 0;
+          if (tSeq > 0) {
+            resolvedIdx = dir.stops.findIndex(s => s.id === targetStopId && (Number(s.kmbSeq) === tSeq || Number(s.ctbSeq) === tSeq));
+          }
+          if (resolvedIdx < 0) resolvedIdx = dir.stops.findIndex(s => s.id === targetStopId);
+        }
+        if (resolvedIdx < 0) resolvedIdx = findNearestStopIdx(dir.stops);
+        if (resolvedIdx < 0) resolvedIdx = 0;
+        state.selectedStopIdx = resolvedIdx;
+        state.selectedStopId = dir.stops[resolvedIdx].id;
       }
 
       updateChromeUI();
       renderPanel({ preserveScroll: false });
-      centerSelectedStopInList(state.selectedStopId, false);
+      centerSelectedStopInList(state.selectedStopIdx, false);
 
       setTimeout(() => {
         ensureMapInitialized();
         if (map) {
           map.invalidateSize();
           renderRouteOnMap(route, state.directionIdx, !targetStopId);
-          if (targetStopId && dir) {
-            const st = dir.stops.find(s => s.id === targetStopId);
-            if (st) flyToStop(st);
+          if (targetStopId && dir && state.selectedStopIdx >= 0 && dir.stops[state.selectedStopIdx]) {
+            flyToStop(dir.stops[state.selectedStopIdx], state.selectedStopIdx);
           }
         }
       }, 60);
@@ -3668,6 +3742,8 @@
       state.activeRouteId = null;
       state.loadingRouteId = null;
       state.routeLoadError = false;
+      state.selectedStopId = null;
+      state.selectedStopIdx = -1;
       resetJourneyState();
       state.userManuallySelectedStop = false;
       updateChromeUI();
@@ -3684,6 +3760,7 @@
     // Single-Route Journey Planner (Board -> Alight + Section Fare)
     function resetJourneyState() {
       state.alightingStopId = null;
+      state.alightingStopIdx = -1;
       state.pickingDestination = false;
       state.selectedJourneyDepIdx = 0;
     }
@@ -3692,10 +3769,11 @@
       const route = getRouteById(state.activeRouteId);
       const dir = route && (route.directions[state.directionIdx] || route.directions[0]);
       const stops = (dir && dir.stops) || [];
-      const bIdx = stops.findIndex(s => s.id === state.selectedStopId);
+      const bIdx = getSelectedStopEntry(dir).idx;
       if (bIdx < 0 || bIdx >= stops.length - 1) { showToast(t('journey_toast_terminus')); return; }
       state.pickingDestination = true;
       state.alightingStopId = null;
+      state.alightingStopIdx = -1;
       state.selectedJourneyDepIdx = 0;
       renderPanel({ preserveScroll: true });
       if (map && route) renderRouteOnMap(route, state.directionIdx, false);
@@ -3706,8 +3784,9 @@
       const route = getRouteById(state.activeRouteId);
       const dir = route && (route.directions[state.directionIdx] || route.directions[0]);
       const stops = (dir && dir.stops) || [];
-      const bIdx = stops.findIndex(s => s.id === state.selectedStopId);
+      const bIdx = getSelectedStopEntry(dir).idx;
       if (bIdx < 0 || aIdx <= bIdx || !stops[aIdx]) { showToast(t('journey_toast_invalid')); return; }
+      state.alightingStopIdx = aIdx;
       state.alightingStopId = stops[aIdx].id;
       state.pickingDestination = false;
       state.selectedJourneyDepIdx = 0;
@@ -3726,16 +3805,15 @@
       renderPanel({ preserveScroll: true });
     }
 
-    function selectStop(stopId, fromMap = false) {
+    function selectStopByIdx(clickedIdx, fromMap = false) {
       const route = getRouteById(state.activeRouteId);
       const dir = route && (route.directions[state.directionIdx] || route.directions[0]);
       if (!dir) return;
       const stops = dir.stops || [];
-      const clickedIdx = stops.findIndex(s => s.id === stopId);
-      if (clickedIdx < 0) return;
+      if (clickedIdx < 0 || clickedIdx >= stops.length) return;
 
       if (state.pickingDestination) {
-        const bIdx = stops.findIndex(s => s.id === state.selectedStopId);
+        const bIdx = getSelectedStopEntry(dir).idx;
         if (clickedIdx > bIdx) setAlightingStopByIndex(clickedIdx);
         else showToast(t('journey_toast_invalid'));
         return;
@@ -3743,18 +3821,27 @@
 
       const stop = stops[clickedIdx];
       state.userManuallySelectedStop = true;
-      state.selectedStopId = stopId;
+      state.selectedStopIdx = clickedIdx;
+      state.selectedStopId = stop.id;
       state.selectedJourneyDepIdx = 0;
-      if (state.alightingStopId) {
-        const aIdx = stops.findIndex(s => s.id === state.alightingStopId);
-        if (aIdx <= clickedIdx) state.alightingStopId = null;
+      if (state.alightingStopIdx >= 0 && state.alightingStopIdx <= clickedIdx) {
+        state.alightingStopIdx = -1;
+        state.alightingStopId = null;
       }
 
       renderPanel({ preserveScroll: true });
-      if (state.alightingStopId) { if (map) renderRouteOnMap(route, state.directionIdx, true); }
-      else flyToStop(stop);
-      centerSelectedStopInList(stopId, true);
+      if (state.alightingStopIdx >= 0) { if (map) renderRouteOnMap(route, state.directionIdx, true); }
+      else flyToStop(stop, clickedIdx);
+      centerSelectedStopInList(clickedIdx, true);
       fetchActiveStopLiveEta(false);
+    }
+
+    function selectStop(stopId, fromMap = false) {
+      const route = getRouteById(state.activeRouteId);
+      const dir = route && (route.directions[state.directionIdx] || route.directions[0]);
+      if (!dir) return;
+      const clickedIdx = (dir.stops || []).findIndex(s => s.id === stopId);
+      if (clickedIdx >= 0) selectStopByIdx(clickedIdx, fromMap);
     }
 
     function flipRouteDirection() {
@@ -3773,12 +3860,13 @@
       resetJourneyState();
       state.userManuallySelectedStop = false;
       const dir = route.directions[state.directionIdx];
-      const nearest = findNearestStop(dir ? dir.stops : []);
-      state.selectedStopId = nearest ? nearest.id : null;
+      const nearestIdx = findNearestStopIdx(dir ? dir.stops : []);
+      state.selectedStopIdx = nearestIdx;
+      state.selectedStopId = (dir && nearestIdx >= 0 && dir.stops[nearestIdx]) ? dir.stops[nearestIdx].id : null;
 
       updateChromeUI();
       renderPanel({ preserveScroll: false });
-      centerSelectedStopInList(state.selectedStopId, false);
+      centerSelectedStopInList(state.selectedStopIdx, false);
       if (map) renderRouteOnMap(route, state.directionIdx, true);
       fetchActiveStopLiveEta(true);
     }
@@ -3787,19 +3875,29 @@
       const route = getRouteById(state.activeRouteId);
       if (!route || !route.directions || !route.directions[dirIdx] || state.directionIdx === dirIdx) return;
       const prevStopId = state.selectedStopId;
+      const prevDir = route.directions[state.directionIdx];
+      const prevStop = getSelectedStopEntry(prevDir).stop;
+      const prevSeq = getStopSeq(prevStop);
       state.directionIdx = dirIdx;
       resetJourneyState();
       const dir = route.directions[dirIdx];
-      const sameStop = prevStopId ? dir.stops.find(s => s.id === prevStopId) : null;
-      if (sameStop) state.selectedStopId = sameStop.id;
-      else {
+      let matchIdx = -1;
+      if (prevStopId && dir.stops) {
+        if (prevSeq > 0) matchIdx = dir.stops.findIndex(s => s.id === prevStopId && getStopSeq(s) === prevSeq);
+        if (matchIdx < 0) matchIdx = dir.stops.findIndex(s => s.id === prevStopId);
+      }
+      if (matchIdx >= 0) {
+        state.selectedStopIdx = matchIdx;
+        state.selectedStopId = dir.stops[matchIdx].id;
+      } else {
         state.userManuallySelectedStop = false;
-        const nearest = findNearestStop(dir.stops);
-        state.selectedStopId = nearest ? nearest.id : (dir.stops[0] ? dir.stops[0].id : null);
+        const nearestIdx = findNearestStopIdx(dir.stops);
+        state.selectedStopIdx = nearestIdx;
+        state.selectedStopId = (nearestIdx >= 0 && dir.stops[nearestIdx]) ? dir.stops[nearestIdx].id : null;
       }
       updateChromeUI();
       renderPanel({ preserveScroll: false });
-      centerSelectedStopInList(state.selectedStopId, false);
+      centerSelectedStopInList(state.selectedStopIdx, false);
       if (map) renderRouteOnMap(route, state.directionIdx, true);
       fetchActiveStopLiveEta(true);
     }
@@ -4031,7 +4129,7 @@
           const isInactive = getNearbyItemSortTier(it) === 2;
           return `
             <button type="button" data-nearby-key="${escapeHtml(it.rdKey)}"
-                    onclick="openRoute('${escapeHtml(it.routeId)}', ${it.dirIdx}, '${escapeHtml(it.stopId)}', true)"
+                    onclick="openRoute('${escapeHtml(it.routeId)}', ${it.dirIdx}, '${escapeHtml(it.stopId)}', true, ${Number(it.kmbSeq || it.ctbSeq || 0)})"
                     class="theme-card theme-card-interactive w-full text-left p-3 rounded-2xl border shadow-sm flex items-center gap-3 active:scale-[0.99] transition ${isInactive ? 'opacity-60' : ''}">
               ${renderRouteBadgeHtml(s.n, s.op, s.ops, s.c, s.tc, 'min-w-[54px] h-11 text-base')}
               <div class="min-w-0 flex-1">
@@ -4266,7 +4364,8 @@
       }
 
       const cards = state.savedStops.map(item => {
-        const entry = getLiveEtaEntry(item.routeId, item.dirIdx, item.stopId);
+        const itemSeq = Number(item.kmbSeq || item.ctbSeq || 0);
+        const entry = getLiveEtaEntry(item.routeId, item.dirIdx, item.stopId, itemSeq);
         const isJoint = item.op === 'JOINT';
         let rightEtaHtml = `<span class="text-xs font-semibold text-slate-400 animate-pulse">${escapeHtml(t('eta_loading'))}</span>`;
 
@@ -4301,7 +4400,7 @@
               <span>${escapeHtml(t('delete_btn'))}</span>
             </button>
             <div data-swipe-key="${escapeHtml(item.key)}"
-                 onclick="if(swipeState.suppressNextClick) return; if(swipeState.openKey){ closeAllSwipes(); return; } openRoute('${escapeHtml(item.routeId)}', ${item.dirIdx}, '${escapeHtml(item.stopId)}', true)"
+                 onclick="if(swipeState.suppressNextClick) return; if(swipeState.openKey){ closeAllSwipes(); return; } openRoute('${escapeHtml(item.routeId)}', ${item.dirIdx}, '${escapeHtml(item.stopId)}', true, ${itemSeq})"
                  class="swipe-card-fg relative z-10 p-3.5 flex items-center gap-3 cursor-pointer">
               ${renderRouteBadgeHtml(item.number, item.op, item.ops, item.color, item.textColor, 'min-w-[52px] h-10 text-sm')}
               <div class="min-w-0 flex-1">
@@ -4512,7 +4611,7 @@
       if (!hasJourney) return '';
       const bStop = stops[bIdx], aStop = stops[aIdx];
       const stopsBetween = aIdx - bIdx;
-      const etaEntry = getLiveEtaEntry(route.id, state.directionIdx, bStop.id);
+      const etaEntry = getLiveEtaEntry(route.id, state.directionIdx, bStop.id, getStopSeq(bStop));
       const deps = (etaEntry ? etaEntry.etas : []).filter(d => d.arrivalDate);
       const safeIdx = deps.length > 0 ? Math.min(state.selectedJourneyDepIdx, deps.length - 1) : -1;
       const activeDep = safeIdx >= 0 ? deps[safeIdx] : null;
@@ -4634,13 +4733,14 @@
       }
 
       const { bIdx, aIdx, hasJourney } = getActiveJourneyContext(dir);
+      const selIdx = getSelectedStopEntry(dir).idx;
 
       const stopsHtml = stopsList.map((stop, idx) => {
-        const isSelected = stop.id === state.selectedStopId;
+        const isSelected = idx === selIdx;
         const isAlight = hasJourney && idx === aIdx;
         const isInRide = hasJourney && idx > bIdx && idx < aIdx;
         const isDimmed = (hasJourney && (idx < bIdx || idx > aIdx)) || (state.pickingDestination && idx < bIdx);
-        const saved = isStopSaved(route.id, state.directionIdx, stop.id);
+        const saved = isStopSaved(route.id, state.directionIdx, stop.id, idx, dir);
         const stopName = locText(stop.nameTc, stop.nameEn);
         const stopFareStr = stop.fare > 0 ? formatFare(stop.fare) : '';
 
@@ -4679,7 +4779,7 @@
 
         let expandedHtml = '';
         if (isSelected && !state.pickingDestination) {
-          const etaBlockHtml = `<div id="active-stop-eta-slot" data-stop-id="${escapeHtml(stop.id)}">${renderActiveStopEtaBlockHtml(route, state.directionIdx, stop)}</div>`;
+          const etaBlockHtml = `<div id="active-stop-eta-slot" data-stop-idx="${idx}">${renderActiveStopEtaBlockHtml(route, state.directionIdx, stop)}</div>`;
 
           const fareNoticeHtml = (stopFareStr || (stop.twoWay && stop.minFare))
             ? `<div class="mt-2 flex flex-wrap items-center gap-1.5 text-[11px]">
@@ -4700,7 +4800,7 @@
                       class="accent-soft-bg accent-border accent-text py-2 px-2 rounded-xl border text-[11px] font-bold flex items-center justify-center gap-1 active:scale-[0.98] transition">
                 <span>🚏</span><span class="truncate">${escapeHtml(t('same_stop_btn'))}</span>
               </button>
-              <button type="button" onclick="openTimetableModal('${escapeHtml(route.id)}', ${state.directionIdx}, '${escapeHtml(stop.id)}', event)"
+              <button type="button" onclick="openTimetableModal('${escapeHtml(route.id)}', ${state.directionIdx}, '${escapeHtml(stop.id)}', event, ${idx})"
                       class="theme-muted-btn py-2 px-2 rounded-xl border text-[11px] font-bold text-slate-700 dark:text-slate-200 flex items-center justify-center gap-1 active:scale-[0.98] transition">
                 <span>🗓️</span><span class="truncate">${escapeHtml(t('timetable_short_btn'))}</span>
               </button>
@@ -4710,7 +4810,7 @@
         }
 
         return `
-          <div id="stop-card-${escapeHtml(stop.id)}" onclick="selectStop('${escapeHtml(stop.id)}', false)"
+          <div id="stop-card-${idx}" onclick="selectStopByIdx(${idx}, false)"
                class="theme-card p-3 rounded-2xl border cursor-pointer transition ${cardBorderClass} ${isDimmed ? 'opacity-50' : ''}">
             <div class="flex items-center gap-2.5">
               <div class="w-6 h-6 rounded-full text-[11px] font-extrabold flex items-center justify-center shrink-0 ${badgeClass}">${escapeHtml(badgeText)}</div>
@@ -4722,7 +4822,7 @@
               ${state.pickingDestination ? '' : `
                 <div class="flex items-center gap-1 shrink-0">
                   ${renderGoogleMapsStopButtonHtml(stop.lat, stop.lng)}
-                  <button type="button" onclick="toggleSaveStop('${escapeHtml(route.id)}', ${state.directionIdx}, '${escapeHtml(stop.id)}', event)"
+                  <button type="button" onclick="toggleSaveStop('${escapeHtml(route.id)}', ${state.directionIdx}, '${escapeHtml(stop.id)}', event, ${idx})"
                           class="w-8 h-8 rounded-full flex items-center justify-center text-lg shrink-0 active:scale-90 transition ${saved ? 'text-amber-400' : 'text-slate-300 dark:text-slate-600 hover:text-amber-400'}"
                           aria-label="Save stop">${saved ? '★' : '☆'}</button>
                 </div>`}
@@ -4776,7 +4876,7 @@
 
     function renderActiveStopEtaBlockHtml(route, dirIdx, stop) {
       const isJoint = route.op === 'JOINT';
-      const etaEntry = getLiveEtaEntry(route.id, dirIdx, stop.id);
+      const etaEntry = getLiveEtaEntry(route.id, dirIdx, stop.id, getStopSeq(stop));
 
       if (!etaEntry || (etaEntry.loading && etaEntry.etas.length === 0)) {
         return `
@@ -4813,14 +4913,14 @@
     }
 
     function updateActiveStopEtaInDom() {
-      if (!state.activeRouteId || !state.selectedStopId) return;
+      if (!state.activeRouteId) return;
       const route = getRouteById(state.activeRouteId);
       const dir = route && (route.directions[state.directionIdx] || route.directions[0]);
-      const stop = dir && dir.stops.find(s => s.id === state.selectedStopId);
+      const { idx: selIdx, stop } = getSelectedStopEntry(dir);
       if (!route || !dir || !stop) return;
 
       const etaSlot = document.getElementById('active-stop-eta-slot');
-      if (etaSlot && etaSlot.getAttribute('data-stop-id') === String(stop.id)) {
+      if (etaSlot && etaSlot.getAttribute('data-stop-idx') === String(selIdx)) {
         etaSlot.innerHTML = renderActiveStopEtaBlockHtml(route, state.directionIdx, stop);
         const jbSlot = document.getElementById('active-journey-banner-slot');
         if (jbSlot) jbSlot.innerHTML = renderJourneyBannerHtml(route, dir);
