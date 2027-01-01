@@ -654,7 +654,7 @@
   </div>
 
   <!-- Floating Toast Notification -->
-  <div id="toast" class="pointer-events-none fixed left-1/2 -translate-x-1/2 bottom-28 z-[1000] opacity-0 translate-y-3 transition-all duration-300">
+  <div id="toast" class="pointer-events-none fixed left-1/2 -translate-x-1/2 bottom-28 z-[1300] opacity-0 translate-y-3 transition-all duration-300">
     <div class="liquid-glass px-4 py-2.5 rounded-full text-xs font-semibold text-slate-900 dark:text-white flex items-center gap-2 whitespace-nowrap">
       <span class="accent-dot h-2 w-2 rounded-full"></span>
       <span id="toast-text"></span>
@@ -1236,6 +1236,11 @@
         ga_settings_sub_hidden: '（頂部橫幅已隱藏 {h} 則）',
         ga_settings_view_btn: '查看公告',
         ga_settings_reset_btn: '重開橫幅',
+        drawer_refreshing: '更新中...',
+        drawer_updated_at: '已更新 {t}',
+        ga_toast_refreshed: '已更新運輸署公告',
+        ga_toast_refresh_failed: '更新失敗，請稍後再試',
+        notices_toast_refreshed: '已更新路線通告',
         data_notice: '零廣告 · 零帳號 · 純 OpenStreetMap ＋ data.gov.hk 官方實時到站 ＋ CSDI 道路幾何。'
       },
       'en-HK': {
@@ -1508,6 +1513,11 @@
         ga_settings_sub_hidden: ' ({h} hidden on banner)',
         ga_settings_view_btn: 'View Alerts',
         ga_settings_reset_btn: 'Restore Banner',
+        drawer_refreshing: 'Refreshing...',
+        drawer_updated_at: 'Updated {t}',
+        ga_toast_refreshed: 'Announcements refreshed',
+        ga_toast_refresh_failed: 'Refresh failed — try again',
+        notices_toast_refreshed: 'Route notices refreshed',
         data_notice: 'Zero Ads · Zero Account · OpenStreetMap + data.gov.hk Official Live ETAs + CSDI Waypoints.'
       }
     };
@@ -3814,7 +3824,8 @@
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 8000);
       try {
-        const res = await fetch(HK_CONFIG.tdStnUrl, { signal: controller.signal, cache: 'no-store' });
+        const url = force ? `${HK_CONFIG.tdStnUrl}?t=${Date.now()}` : HK_CONFIG.tdStnUrl;
+        const res = await fetch(url, { signal: controller.signal, cache: 'no-store' });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const xmlText = await res.text();
         const doc = new DOMParser().parseFromString(xmlText, 'text/xml');
@@ -4083,9 +4094,46 @@
       if (m) m.classList.add('hidden');
     }
 
-    function refreshRouteNoticesModal() {
+    let noticesRefreshDoneTimer = null;
+    async function refreshRouteNoticesModal() {
       const route = getRouteById(state.noticesModal.routeId || state.activeRouteId);
-      if (route) fetchNoticesForRoute(route, true);
+      if (!route || state.noticesModal.refreshing) return;
+      clearTimeout(noticesRefreshDoneTimer);
+      state.noticesModal.refreshing = true;
+      state.noticesModal.refreshDone = false;
+      renderRouteNoticesModal();
+      const startedAt = Date.now();
+      const entry = await fetchNoticesForRoute(route, true);
+      const elapsed = Date.now() - startedAt;
+      if (elapsed < 450) await new Promise(r => setTimeout(r, 450 - elapsed));
+      state.noticesModal.refreshing = false;
+      const ok = !!(entry && !entry.error);
+      state.noticesModal.refreshDone = ok;
+      renderRouteNoticesModal();
+      if (navigator.vibrate) try { navigator.vibrate(10); } catch {}
+      showToast(ok ? t('notices_toast_refreshed') : t('ga_toast_refresh_failed'));
+      if (ok) {
+        noticesRefreshDoneTimer = setTimeout(() => {
+          state.noticesModal.refreshDone = false;
+          if (state.noticesModal.open) renderRouteNoticesModal();
+        }, 1500);
+      }
+    }
+
+    function formatHkTimeShort(tsMs) {
+      if (!tsMs) return '';
+      const d = new Date(tsMs);
+      if (Number.isNaN(d.getTime())) return '';
+      try {
+        const parts = new Intl.DateTimeFormat('en-GB', {
+          timeZone: 'Asia/Hong_Kong', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false
+        }).formatToParts(d);
+        const p = {};
+        parts.forEach(x => { p[x.type] = x.value; });
+        return `${p.hour}:${p.minute}:${p.second}`;
+      } catch {
+        return d.toTimeString().slice(0, 8);
+      }
     }
 
     function formatCtbSyncedShort(isoStr) {
@@ -4110,8 +4158,14 @@
       const route = getRouteById(state.noticesModal.routeId || state.activeRouteId);
       if (!route) return;
 
+      const prevScrollEl = sheet.querySelector('[data-scroll-area]');
+      const prevScrollTop = prevScrollEl ? prevScrollEl.scrollTop : 0;
+
       const ns = state.routeNoticesByRoute[route.id] || { loading: true, error: false, notices: [], ctbSyncedAt: '' };
       const notices = Array.isArray(ns.notices) ? ns.notices : [];
+      const isSpinning = Boolean(ns.loading || state.noticesModal.refreshing);
+      const isDone = Boolean(!isSpinning && state.noticesModal.refreshDone);
+      const updatedTimeStr = formatHkTimeShort(ns.fetchedAt);
       const opLabel = getOperatorDisplayName(route.op, route.ops);
       const footerSourceText = route.op === 'JOINT'
         ? t('notices_footer_joint')
@@ -4183,6 +4237,15 @@
           </div>`;
       }
 
+      const refreshBtnCls = isDone
+        ? 'bg-emerald-500/15 border-emerald-500/45 text-emerald-600 dark:text-emerald-400'
+        : 'theme-muted-btn accent-text';
+      const statusRightHtml = isSpinning
+        ? `<span class="text-[10px] font-bold accent-text animate-pulse">${escapeHtml(t('drawer_refreshing'))}</span>`
+        : (updatedTimeStr
+          ? `<span class="text-[10px] font-semibold tabular-nums ${isDone ? 'text-emerald-600 dark:text-emerald-400' : 'opacity-80'}">${isDone ? '✓ ' : ''}${escapeHtml(t('drawer_updated_at').replace('{t}', updatedTimeStr))}${ctbSyncShort ? ` · ${escapeHtml(t('notices_ctb_synced').replace('{t}', ctbSyncShort))}` : ''}</span>`
+          : (ctbSyncShort ? `<span class="text-[10px] opacity-80 tabular-nums">${escapeHtml(t('notices_ctb_synced').replace('{t}', ctbSyncShort))}</span>` : ''));
+
       sheet.innerHTML = `
         <div class="w-full pt-2.5 pb-1 flex justify-center shrink-0"><div class="w-10 h-1 rounded-full bg-slate-400/50 dark:bg-slate-500/60"></div></div>
         <div class="px-4 pt-1 pb-3 border-b theme-border shrink-0">
@@ -4198,24 +4261,28 @@
               </div>
             </div>
             <div class="flex items-center gap-1.5 shrink-0">
-              <button type="button" onclick="refreshRouteNoticesModal()"
-                      class="theme-muted-btn w-8 h-8 rounded-full border accent-text flex items-center justify-center text-sm font-bold active:scale-90 transition ${ns.loading ? 'animate-spin' : ''}"
-                      aria-label="${escapeHtml(t('notices_refresh'))}">↻</button>
+              <button type="button" onclick="refreshRouteNoticesModal()" ${isSpinning ? 'disabled' : ''}
+                      class="w-8 h-8 rounded-full border flex items-center justify-center text-sm font-bold active:scale-90 transition ${refreshBtnCls} ${isSpinning ? 'opacity-75' : ''}"
+                      aria-label="${escapeHtml(t('notices_refresh'))}">${isDone ? '✓' : `<span class="inline-block leading-none ${isSpinning ? 'animate-spin' : ''}">↻</span>`}</button>
               <button type="button" onclick="closeRouteNoticesModal()"
                       class="theme-muted-btn w-8 h-8 rounded-full border text-slate-600 dark:text-slate-300 flex items-center justify-center text-sm font-bold active:scale-90 transition"
                       aria-label="Close">✕</button>
             </div>
           </div>
         </div>
-        ${notices.length > 0 ? `
-          <div class="theme-muted px-4 py-1.5 border-b theme-border flex items-center justify-between text-[11px] text-slate-600 dark:text-slate-300 shrink-0">
-            <span class="font-bold">${escapeHtml(t('notices_count_summary').replace('{n}', String(notices.length)))}</span>
-            ${ctbSyncShort ? `<span class="text-[10px] opacity-80 tabular-nums">${escapeHtml(t('notices_ctb_synced').replace('{t}', ctbSyncShort))}</span>` : ''}
+        ${(notices.length > 0 || isSpinning || updatedTimeStr) ? `
+          <div class="theme-muted px-4 py-1.5 border-b theme-border flex items-center justify-between gap-2 text-[11px] text-slate-600 dark:text-slate-300 shrink-0">
+            <span class="font-bold shrink-0">${escapeHtml(t('notices_count_summary').replace('{n}', String(notices.length)))}</span>
+            <span class="truncate text-right">${statusRightHtml}</span>
           </div>` : ''}
         <div data-scroll-area class="flex-1 overflow-y-auto px-4 py-3">${bodyHtml}</div>
         <div class="theme-muted px-4 py-2.5 border-t theme-border text-[10px] text-slate-500 dark:text-slate-400 shrink-0" style="padding-bottom: max(var(--sab), 10px);">
           ${escapeHtml(footerSourceText)}
         </div>`;
+      if (prevScrollTop > 0) {
+        const nextScrollEl = sheet.querySelector('[data-scroll-area]');
+        if (nextScrollEl) nextScrollEl.scrollTop = prevScrollTop;
+      }
     }
 
     /**
@@ -4453,59 +4520,69 @@
       return out;
     }
 
+    let globalAnnFetchPromise = null;
     async function fetchGlobalAnnouncements(force = false) {
       const ga = state.globalAnn;
-      if (ga.loading) return ga;
+      if (ga.loading && globalAnnFetchPromise) return globalAnnFetchPromise;
       if (!force && ga.fetchedAt && (Date.now() - ga.fetchedAt) < HK_CONFIG.globalAnnCacheMs) {
         return ga;
       }
       ga.loading = true;
       if (state.globalAnnModal.open) renderGlobalAnnModal();
 
-      const results = await Promise.allSettled([
-        fetchRssFeedWithTimeout(HK_CONFIG.tdPressTcUrl, 8000),
-        fetchRssFeedWithTimeout(HK_CONFIG.tdPressEnUrl, 8000),
-        fetchRssFeedWithTimeout(HK_CONFIG.tdNoticesTcUrl, 8000),
-        fetchRssFeedWithTimeout(HK_CONFIG.tdNoticesEnUrl, 8000),
-        fetchTdSpecialTrafficNews(force)
-      ]);
+      const run = (async () => {
+        const bust = force ? `?t=${Date.now()}` : '';
+        const results = await Promise.allSettled([
+          fetchRssFeedWithTimeout(HK_CONFIG.tdPressTcUrl + bust, 8000),
+          fetchRssFeedWithTimeout(HK_CONFIG.tdPressEnUrl + bust, 8000),
+          fetchRssFeedWithTimeout(HK_CONFIG.tdNoticesTcUrl + bust, 8000),
+          fetchRssFeedWithTimeout(HK_CONFIG.tdNoticesEnUrl + bust, 8000),
+          fetchTdSpecialTrafficNews(force)
+        ]);
 
-      const pressTc = results[0].status === 'fulfilled' ? results[0].value : [];
-      const pressEn = results[1].status === 'fulfilled' ? results[1].value : [];
-      const noticesTc = results[2].status === 'fulfilled' ? results[2].value : [];
-      const noticesEn = results[3].status === 'fulfilled' ? results[3].value : [];
-      const stnItems = results[4].status === 'fulfilled' ? results[4].value : [];
+        const pressTc = results[0].status === 'fulfilled' ? results[0].value : [];
+        const pressEn = results[1].status === 'fulfilled' ? results[1].value : [];
+        const noticesTc = results[2].status === 'fulfilled' ? results[2].value : [];
+        const noticesEn = results[3].status === 'fulfilled' ? results[3].value : [];
+        const stnItems = results[4].status === 'fulfilled' ? results[4].value : [];
 
-      const anyOk = results[0].status === 'fulfilled' || results[1].status === 'fulfilled' ||
-                    results[2].status === 'fulfilled' || results[3].status === 'fulfilled' ||
-                    results[4].status === 'fulfilled';
+        const anyOk = results[0].status === 'fulfilled' || results[1].status === 'fulfilled' ||
+                      results[2].status === 'fulfilled' || results[3].status === 'fulfilled' ||
+                      results[4].status === 'fulfilled';
 
-      if (anyOk) {
-        const urgentItems = extractGlobalTdStnItems(stnItems);
-        const pressItems = pairBilingualPressItems(pressTc, pressEn);
-        const merged = [...urgentItems, ...pressItems];
-        // Sort: urgent first -> fare/weather priority (when recent <= 10d) -> newest pubDate
-        const tenDaysAgo = Date.now() - (HK_CONFIG.globalAnnBannerMaxAgeDays * 86400000);
-        merged.sort((a, b) => {
-          const effA = (a.priority <= 1 && (a.cat === 'urgent' || a.pubMs >= tenDaysAgo)) ? a.priority : 2;
-          const effB = (b.priority <= 1 && (b.cat === 'urgent' || b.pubMs >= tenDaysAgo)) ? b.priority : 2;
-          if (effA !== effB) return effA - effB;
-          return (b.pubMs || 0) - (a.pubMs || 0);
-        });
+        if (anyOk) {
+          const urgentItems = extractGlobalTdStnItems(stnItems);
+          const pressItems = pairBilingualPressItems(pressTc, pressEn);
+          const merged = [...urgentItems, ...pressItems];
+          // Sort: urgent first -> fare/weather priority (when recent <= 10d) -> newest pubDate
+          const tenDaysAgo = Date.now() - (HK_CONFIG.globalAnnBannerMaxAgeDays * 86400000);
+          merged.sort((a, b) => {
+            const effA = (a.priority <= 1 && (a.cat === 'urgent' || a.pubMs >= tenDaysAgo)) ? a.priority : 2;
+            const effB = (b.priority <= 1 && (b.cat === 'urgent' || b.pubMs >= tenDaysAgo)) ? b.priority : 2;
+            if (effA !== effB) return effA - effB;
+            return (b.pubMs || 0) - (a.pubMs || 0);
+          });
 
-        ga.items = merged.slice(0, 15);
-        ga.trafficNotices = pairBilingualTrafficNotices(noticesTc, noticesEn);
-        ga.fetchedAt = Date.now();
-        ga.error = false;
-      } else {
-        ga.error = ga.items.length === 0 && ga.trafficNotices.length === 0;
-      }
+          ga.items = merged.slice(0, 15);
+          ga.trafficNotices = pairBilingualTrafficNotices(noticesTc, noticesEn);
+          ga.fetchedAt = Date.now();
+          ga.error = false;
+          ga.lastFetchOk = true;
+        } else {
+          ga.error = ga.items.length === 0 && ga.trafficNotices.length === 0;
+          ga.lastFetchOk = false;
+        }
 
-      ga.loading = false;
-      updateGlobalAnnBannerInDom();
-      if (state.globalAnnModal.open) renderGlobalAnnModal();
-      if (state.activeTab === 'settings' && !state.activeRouteId) renderPanel({ preserveScroll: true });
-      return ga;
+        ga.loading = false;
+        globalAnnFetchPromise = null;
+        updateGlobalAnnBannerInDom();
+        if (state.globalAnnModal.open) renderGlobalAnnModal();
+        if (state.activeTab === 'settings' && !state.activeRouteId) renderPanel({ preserveScroll: true });
+        return ga;
+      })();
+
+      globalAnnFetchPromise = run;
+      return run;
     }
 
     function getBannerCandidateAnnouncements() {
@@ -4745,8 +4822,29 @@
       renderGlobalAnnModal();
     }
 
-    function refreshGlobalAnnouncementsModal() {
-      fetchGlobalAnnouncements(true);
+    let globalAnnRefreshDoneTimer = null;
+    async function refreshGlobalAnnouncementsModal() {
+      if (state.globalAnnModal.refreshing) return;
+      clearTimeout(globalAnnRefreshDoneTimer);
+      state.globalAnnModal.refreshing = true;
+      state.globalAnnModal.refreshDone = false;
+      renderGlobalAnnModal();
+      const startedAt = Date.now();
+      const ga = await fetchGlobalAnnouncements(true);
+      const elapsed = Date.now() - startedAt;
+      if (elapsed < 450) await new Promise(r => setTimeout(r, 450 - elapsed));
+      state.globalAnnModal.refreshing = false;
+      const ok = !!(ga && ga.lastFetchOk !== false && !ga.error);
+      state.globalAnnModal.refreshDone = ok;
+      renderGlobalAnnModal();
+      if (navigator.vibrate) try { navigator.vibrate(10); } catch {}
+      showToast(ok ? t('ga_toast_refreshed') : t('ga_toast_refresh_failed'));
+      if (ok) {
+        globalAnnRefreshDoneTimer = setTimeout(() => {
+          state.globalAnnModal.refreshDone = false;
+          if (state.globalAnnModal.open) renderGlobalAnnModal();
+        }, 1500);
+      }
     }
 
     function renderGlobalAnnActionBtnHtml(link) {
@@ -4767,10 +4865,17 @@
     function renderGlobalAnnModal() {
       const sheet = document.getElementById('global-ann-sheet');
       if (!sheet || !state.globalAnnModal.open) return;
+
+      const prevScrollEl = sheet.querySelector('[data-scroll-area]');
+      const prevScrollTop = prevScrollEl ? prevScrollEl.scrollTop : 0;
+
       const ga = state.globalAnn;
       const tab = state.globalAnnModal.tab || 'global';
       const focusId = state.globalAnnModal.focusId;
       const hiddenCount = getHiddenBannerAnnCount();
+      const isSpinning = Boolean(ga.loading || state.globalAnnModal.refreshing);
+      const isDone = Boolean(!isSpinning && state.globalAnnModal.refreshDone);
+      const updatedTimeStr = formatHkTimeShort(ga.fetchedAt);
 
       const rawList = tab === 'td_notices' ? (ga.trafficNotices || []) : (ga.items || []);
       // Put tapped announcement right at the top when opened from the banner
@@ -4845,18 +4950,27 @@
           </button>`;
       };
 
+      const refreshBtnCls = isDone
+        ? 'bg-emerald-500/15 border-emerald-500/45 text-emerald-600 dark:text-emerald-400'
+        : 'theme-muted-btn accent-text';
+      const subStatusHtml = isSpinning
+        ? `<span class="font-bold accent-text animate-pulse">${escapeHtml(t('drawer_refreshing'))}</span>`
+        : (updatedTimeStr
+          ? `<span class="tabular-nums ${isDone ? 'font-bold text-emerald-600 dark:text-emerald-400' : ''}">${isDone ? '✓ ' : ''}${escapeHtml(t('drawer_updated_at').replace('{t}', updatedTimeStr))}</span>`
+          : escapeHtml(t('ga_modal_sub')));
+
       sheet.innerHTML = `
         <div class="w-full pt-2.5 pb-1 flex justify-center shrink-0"><div class="w-10 h-1 rounded-full bg-slate-400/50 dark:bg-slate-500/60"></div></div>
         <div class="px-4 pt-1 pb-3 border-b theme-border shrink-0 space-y-2.5">
           <div class="flex items-start justify-between gap-2.5">
             <div class="min-w-0">
               <h2 class="text-sm font-extrabold text-slate-900 dark:text-white truncate">${escapeHtml(t('ga_modal_title'))}</h2>
-              <div class="text-[11px] text-slate-500 dark:text-slate-400 truncate mt-0.5">${escapeHtml(t('ga_modal_sub'))}</div>
+              <div class="text-[11px] text-slate-500 dark:text-slate-400 truncate mt-0.5">${subStatusHtml}</div>
             </div>
             <div class="flex items-center gap-1.5 shrink-0">
-              <button type="button" onclick="refreshGlobalAnnouncementsModal()"
-                      class="theme-muted-btn w-8 h-8 rounded-full border accent-text flex items-center justify-center text-sm font-bold active:scale-90 transition ${ga.loading ? 'animate-spin' : ''}"
-                      aria-label="${escapeHtml(t('notices_refresh'))}">↻</button>
+              <button type="button" onclick="refreshGlobalAnnouncementsModal()" ${isSpinning ? 'disabled' : ''}
+                      class="w-8 h-8 rounded-full border flex items-center justify-center text-sm font-bold active:scale-90 transition ${refreshBtnCls} ${isSpinning ? 'opacity-75' : ''}"
+                      aria-label="${escapeHtml(t('notices_refresh'))}">${isDone ? '✓' : `<span class="inline-block leading-none ${isSpinning ? 'animate-spin' : ''}">↻</span>`}</button>
               <button type="button" onclick="closeGlobalAnnModal()"
                       class="theme-muted-btn w-8 h-8 rounded-full border text-slate-600 dark:text-slate-300 flex items-center justify-center text-sm font-bold active:scale-90 transition"
                       aria-label="Close">✕</button>
@@ -4876,6 +4990,10 @@
         <div class="theme-muted px-4 py-2.5 border-t theme-border text-[10px] text-slate-500 dark:text-slate-400 shrink-0" style="padding-bottom: max(var(--sab), 10px);">
           ${escapeHtml(t('ga_footer_source'))}
         </div>`;
+      if (prevScrollTop > 0) {
+        const nextScrollEl = sheet.querySelector('[data-scroll-area]');
+        if (nextScrollEl) nextScrollEl.scrollTop = prevScrollTop;
+      }
     }
 
     /**
