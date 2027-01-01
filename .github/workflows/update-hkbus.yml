@@ -8,8 +8,10 @@ on:
       - '.gitignore'
       - 'worker/**'
   schedule:
-    # Daily at 04:30 HKT (20:30 UTC)
+    # Daily full static dataset rebuild at 04:30 HKT (20:30 UTC)
     - cron: '30 20 * * *'
+    # Lightweight Citybus passenger notices refresh every 4 hours (08:00, 12:00, 16:00, 20:00, 00:00 HKT)
+    - cron: '0 0,4,8,12,16 * * *'
   workflow_dispatch:
     inputs:
       force_rebuild_data:
@@ -39,19 +41,25 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Determine whether to rebuild static data
+      - name: Determine whether to rebuild static data or refresh CTB notices
         id: check
         shell: bash
         run: |
+          REBUILD="false"
+          REFRESH_NOTICES="false"
           if [ "${{ github.event_name }}" = "schedule" ]; then
-            echo "rebuild=true" >> "$GITHUB_OUTPUT"
+            if [ "${{ github.event.schedule }}" = "30 20 * * *" ]; then
+              REBUILD="true"
+            else
+              REFRESH_NOTICES="true"
+            fi
           elif [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.force_rebuild_data }}" = "true" ]; then
-            echo "rebuild=true" >> "$GITHUB_OUTPUT"
+            REBUILD="true"
           elif git diff --name-only HEAD~1 HEAD 2>/dev/null | grep -q '^scripts/build_hkbus.py$'; then
-            echo "rebuild=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "rebuild=false" >> "$GITHUB_OUTPUT"
+            REBUILD="true"
           fi
+          echo "rebuild=${REBUILD}" >> "$GITHUB_OUTPUT"
+          echo "refresh_notices=${REFRESH_NOTICES}" >> "$GITHUB_OUTPUT"
           echo "date_key=$(TZ=Asia/Hong_Kong date +%Y%m%d)" >> "$GITHUB_OUTPUT"
 
       - name: Restore cached Hong Kong dataset
@@ -72,13 +80,18 @@ jobs:
           else
             echo "has_cache=false" >> "$GITHUB_OUTPUT"
           fi
+          if [ -f _site/data/ctb_notices.json ]; then
+            echo "has_notices=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_notices=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
 
-      - name: Build Hong Kong static bus dataset (data.gov.hk + CSDI)
+      - name: Build Hong Kong static bus dataset (data.gov.hk + CSDI + CTB notices)
         id: build-data
         if: steps.check.outputs.rebuild == 'true' || steps.data-state.outputs.has_cache != 'true'
         shell: bash
@@ -96,8 +109,20 @@ jobs:
             exit 1
           fi
 
+      - name: Refresh Citybus passenger notices (fast mode)
+        id: refresh-notices
+        if: steps.build-data.outputs.built != 'true' && (steps.check.outputs.refresh_notices == 'true' || steps.data-state.outputs.has_notices != 'true')
+        shell: bash
+        run: |
+          if python3 scripts/build_hkbus.py --notices-only --out-dir _site/data; then
+            echo "updated=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::CTB notices refresh failed; keeping previous ctb_notices.json if present."
+            echo "updated=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Save dataset cache for fast UI deploys
-        if: steps.build-data.outputs.built == 'true'
+        if: steps.build-data.outputs.built == 'true' || steps.refresh-notices.outputs.updated == 'true'
         uses: actions/cache/save@v4
         with:
           path: _site/data

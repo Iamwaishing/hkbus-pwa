@@ -659,6 +659,11 @@
     <div id="stopboard-sheet" class="tt-sheet-enter theme-card w-full sm:max-w-lg max-h-[84vh] rounded-t-[28px] sm:rounded-3xl border-t sm:border shadow-2xl flex flex-col overflow-hidden"></div>
   </div>
 
+  <!-- Route Notices & Special Traffic News Modal (路線通告) -->
+  <div id="notices-modal" class="hidden fixed inset-0 z-[1135] bg-slate-950/60 backdrop-blur-[3px] flex items-end sm:items-center justify-center sm:p-4" onclick="if(event.target===this) closeRouteNoticesModal()">
+    <div id="notices-sheet" class="tt-sheet-enter theme-card w-full sm:max-w-lg max-h-[84vh] rounded-t-[28px] sm:rounded-3xl border-t sm:border shadow-2xl flex flex-col overflow-hidden"></div>
+  </div>
+
   <!-- ==================== APPLICATION LOGIC ==================== -->
   <script>
     /**
@@ -668,7 +673,11 @@
       dataBaseUrl: './data',
       kmbApiBase: 'https://data.etabus.gov.hk/v1/transport/kmb',
       ctbApiBase: 'https://rt.data.gov.hk/v2/transport/citybus',
+      kmbNoticeBase: 'https://search.kmb.hk/KMBWebSite/Function/FunctionRequest.ashx',
+      kmbNoticePdfBase: 'https://search.kmb.hk/KMBWebSite/AnnouncementPicture.ashx?url=',
+      tdStnUrl: 'https://resource.data.one.gov.hk/td/en/specialtrafficnews.xml',
       etaCacheMs: 20000,
+      noticesCacheMs: 5 * 60 * 1000,
       livePollIntervalMs: 20000,
       maxRenderedRoutes: 90,
       maxNearbyItems: 50,
@@ -965,7 +974,34 @@
         eta_none: '暫無班次資料',
         eta_error: '暫時未能取得實時到站',
         official_live_pill: '官方實時到站 (data.gov.hk)',
+        official_live_pill_short: '官方實時',
         official_csdi_pill: 'CSDI 真實道路軌跡',
+        notices_btn: '通告',
+        notices_title: '路線通告',
+        notices_loading: '正在載入官方通告...',
+        notices_empty_title: '目前暫無官方通告',
+        notices_empty_desc: '呢條路線目前未有官方改道、臨時停站或特別服務通告。',
+        notices_error_title: '暫時未能讀取通告',
+        notices_retry: '重試',
+        notices_refresh: '重新整理',
+        notices_count_summary: '共 {n} 則官方通告',
+        notices_open_pdf: '查看官方通告',
+        notices_source_kmb: '九巴通告',
+        notices_source_lwb: '龍運通告',
+        notices_source_ctb: '城巴通告',
+        notices_source_td: '運輸署特別交通消息',
+        notices_footer_kmb: '來源：九巴／龍運官方通告（即時）＋ 運輸署特別交通消息',
+        notices_footer_ctb: '來源：城巴官方通告（定時同步）＋ 運輸署特別交通消息（即時）',
+        notices_footer_joint: '來源：九巴即時通告 ＋ 城巴定時同步 ＋ 運輸署特別交通消息',
+        notices_ctb_synced: '城巴同步：{t}',
+        notices_bound_o: '只限去程',
+        notices_bound_i: '只限回程',
+        notice_cat_td_stn: '突發交通消息',
+        notice_cat_suspension: '停站／暫停',
+        notice_cat_diversion: '改道安排',
+        notice_cat_stop_change: '巴士站遷移',
+        notice_cat_service: '班次／特別服務',
+        notice_cat_general: '乘客通告',
         eta_mode_both: '倒數+時間',
         eta_mode_countdown: '只睇倒數',
         eta_mode_time: '只睇時間',
@@ -1177,7 +1213,34 @@
         eta_none: 'No upcoming departures',
         eta_error: 'Unable to fetch live ETA',
         official_live_pill: 'Official Live ETA (data.gov.hk)',
+        official_live_pill_short: 'Live ETA',
         official_csdi_pill: 'CSDI Road Geometry',
+        notices_btn: 'Notices',
+        notices_title: 'Route Notices',
+        notices_loading: 'Loading official notices...',
+        notices_empty_title: 'No Active Notices',
+        notices_empty_desc: 'There are currently no official diversion, stop relocation, or special service notices for this route.',
+        notices_error_title: 'Unable to load notices',
+        notices_retry: 'Retry',
+        notices_refresh: 'Refresh',
+        notices_count_summary: '{n} official notice(s)',
+        notices_open_pdf: 'View Official PDF',
+        notices_source_kmb: 'KMB Notice',
+        notices_source_lwb: 'LWB Notice',
+        notices_source_ctb: 'Citybus Notice',
+        notices_source_td: 'TD Special Traffic News',
+        notices_footer_kmb: 'Sources: KMB/LWB Live Notices + TD Special Traffic News',
+        notices_footer_ctb: 'Sources: Citybus Notices (auto-synced) + TD Special Traffic News (live)',
+        notices_footer_joint: 'Sources: KMB Live + Citybus Synced + TD Special Traffic News',
+        notices_ctb_synced: 'CTB synced: {t}',
+        notices_bound_o: 'Outbound only',
+        notices_bound_i: 'Inbound only',
+        notice_cat_td_stn: 'Traffic Alert',
+        notice_cat_suspension: 'Suspension',
+        notice_cat_diversion: 'Diversion',
+        notice_cat_stop_change: 'Stop Relocation',
+        notice_cat_service: 'Service Update',
+        notice_cat_general: 'Passenger Notice',
         eta_mode_both: 'Min + Time',
         eta_mode_countdown: 'Min Only',
         eta_mode_time: 'Time Only',
@@ -1791,9 +1854,16 @@
       stopEtaCache: {},
       kmbWholeStopCache: {},    // kmbStopId -> { fetchedAt, raw: [...] }
 
+      // Route notices caches (KMB/LWB live + CTB synced JSON + TD Special Traffic News live)
+      ctbNoticesIndex: null,
+      ctbNoticesPromise: null,
+      tdStnCache: null,         // { fetchedAt, items: [...] }
+      routeNoticesByRoute: {},  // routeId -> { fetchedAt, loading, error, notices: [...], ctbSyncedAt }
+
       // Modals
       timetableModal: { open: false, routeId: null, dirIdx: 0, stopId: null, dayTab: 'wk' },
       stopBoardModal: { open: false, stop: null, items: [], loading: false },
+      noticesModal: { open: false, routeId: null },
 
       // Timers
       livePollTimer: null,
@@ -3571,6 +3641,464 @@
     }
 
     /**
+     * 13B. ROUTE NOTICES & SPECIAL TRAFFIC NEWS ENGINE + MODAL (路線通告)
+     * Combines:
+     *  - KMB / LWB live per-route passenger notices (search.kmb.hk, direct CORS JSON + official PDFs)
+     *  - Citybus (CTB) bilingual per-route notices (data/ctb_notices.json synced by GitHub Actions)
+     *  - Transport Department live Special Traffic News (resource.data.one.gov.hk, direct CORS XML)
+     */
+    function escapeRegExp(s) {
+      return String(s || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    }
+
+    function classifyHkNoticeCategory(titleTc, titleEn, isTdStn = false) {
+      if (isTdStn) return { cat: 'td_stn', severe: true };
+      const txt = `${titleTc || ''} ${titleEn || ''}`;
+      if (/暫停|停用|取消|suspend|cancel/i.test(txt)) return { cat: 'suspension', severe: true };
+      if (/改道|臨時交通|封路|diversion|road closure|traffic arrangement/i.test(txt)) return { cat: 'diversion', severe: false };
+      if (/遷移|搬遷|新站|巴士站|relocat|bus stop/i.test(txt)) return { cat: 'stop_change', severe: false };
+      if (/加強|延長|特別|加班|時間表|活動|節|enhance|extension|special|event|timetable|service/i.test(txt)) return { cat: 'service', severe: false };
+      return { cat: 'general', severe: false };
+    }
+
+    async function ensureCtbNoticesLoaded(force = false) {
+      if (!force && state.ctbNoticesIndex) return state.ctbNoticesIndex;
+      if (!force && state.ctbNoticesPromise) return state.ctbNoticesPromise;
+      const p = (async () => {
+        try {
+          const bust = force ? `?t=${Date.now()}` : getDataVersionQuery();
+          const res = await fetch(`${HK_CONFIG.dataBaseUrl}/ctb_notices.json${bust}`, { cache: 'no-cache' });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const data = await res.json();
+          if (data && data.items && data.routes) {
+            state.ctbNoticesIndex = data;
+            return data;
+          }
+        } catch (err) {
+          console.warn('CTB notices index unavailable:', err && err.message ? err.message : err);
+        }
+        return state.ctbNoticesIndex;
+      })().finally(() => {
+        state.ctbNoticesPromise = null;
+      });
+      state.ctbNoticesPromise = p;
+      return p;
+    }
+
+    async function fetchTdSpecialTrafficNews(force = false) {
+      const cached = state.tdStnCache;
+      if (!force && cached && (Date.now() - cached.fetchedAt) < HK_CONFIG.noticesCacheMs) {
+        return cached.items;
+      }
+      if (typeof DOMParser === 'undefined') return [];
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 8000);
+      try {
+        const res = await fetch(HK_CONFIG.tdStnUrl, { signal: controller.signal, cache: 'no-store' });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const xmlText = await res.text();
+        const doc = new DOMParser().parseFromString(xmlText, 'text/xml');
+        const msgNodes = Array.from(doc.getElementsByTagName('message'));
+        const items = [];
+        for (const node of msgNodes) {
+          const getTag = (tag) => {
+            const el = node.getElementsByTagName(tag)[0];
+            return el && el.textContent ? el.textContent.trim() : '';
+          };
+          const msgId = getTag('msgID');
+          const chinText = getTag('ChinText') || getTag('ChinShort');
+          const engText = getTag('EngText') || getTag('EngShort');
+          const refDate = getTag('ReferenceDate');
+          if (!chinText && !engText) continue;
+          // Skip resolved/re-opened traffic clearance bulletins
+          if (/現已解封|已恢復正常|現已重開|re-?opened|returned to normal/i.test(`${chinText} ${engText}`)) continue;
+          items.push({ msgId, chinText, engText, refDate });
+        }
+        state.tdStnCache = { fetchedAt: Date.now(), items };
+        return items;
+      } catch (err) {
+        return cached ? cached.items : [];
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    function matchTdStnForRoute(stnItems, routeNum) {
+      if (!Array.isArray(stnItems) || stnItems.length === 0 || !routeNum) return [];
+      const rUp = String(routeNum).trim().toUpperCase();
+      if (!rUp) return [];
+      const esc = escapeRegExp(rUp);
+      // Require actual bus context (NOT bare "Route" which matches HK highways "Route 1" / "1號幹線")
+      const busCtxRe = /巴士|專營巴士|九巴|城巴|龍運|\bbus(?:es)?\b|\bkmb\b|\bctb\b|\bcitybus\b|\blwb\b/i;
+      const isSingleDigit = /^\d$/.test(rUp);
+      const exactRe = isSingleDigit
+        ? new RegExp(`(?:(?:巴士|九巴|城巴|龍運|專營巴士)路線|路線第|(?:bus|kmb|ctb|citybus|lwb)\\s+routes?)\\s*[^\\n。.;]{0,40}(?<![A-Z0-9\\-\\/])${esc}(?![A-Z0-9\\-\\/號])`, 'i')
+        : new RegExp(`(?<![A-Z0-9\\-\\/])${esc}(?![A-Z0-9\\-\\/])`, 'i');
+
+      const matched = [];
+      for (const it of stnItems) {
+        const combined = `${it.chinText || ''}\n${it.engText || ''}`;
+        if (!busCtxRe.test(combined)) continue;
+        // Strip HK highway mentions like "1號幹線" / "Route 3" when checking
+        const cleaned = combined.replace(/\d+\s*號幹線/g, '');
+        if (!exactRe.test(cleaned)) continue;
+        const firstTc = (it.chinText || '').split(/\n|。/)[0].trim();
+        const firstEn = (it.engText || '').split(/\n|\./)[0].trim();
+        matched.push({
+          id: `td-${it.msgId || firstTc.slice(0, 20)}`,
+          source: 'TD',
+          cat: 'td_stn',
+          severe: true,
+          titleTc: firstTc || t('notice_cat_td_stn'),
+          titleEn: firstEn || t('notice_cat_td_stn'),
+          descTc: it.chinText || '',
+          descEn: it.engText || '',
+          date: it.refDate || '',
+          refNo: '',
+          url: '',
+          bounds: ['O', 'I']
+        });
+      }
+      return matched;
+    }
+
+    async function fetchKmbNoticesForRoute(routeNum, hasInbound, isLwb = false) {
+      const rn = String(routeNum || '').trim().toUpperCase();
+      if (!rn) return [];
+      const boundsToFetch = hasInbound ? ['1', '2'] : ['1'];
+      const results = await Promise.allSettled(boundsToFetch.map(async (b) => {
+        const url = `${HK_CONFIG.kmbNoticeBase}?action=getAnnounce&route=${encodeURIComponent(rn)}&bound=${b}`;
+        const json = await fetchJsonWithTimeout(url, 8000);
+        const list = (json && Array.isArray(json.data)) ? json.data : [];
+        return { boundChar: b === '1' ? 'O' : 'I', list };
+      }));
+
+      let anyOk = false;
+      const byKey = new Map();
+      for (const r of results) {
+        if (r.status !== 'fulfilled') continue;
+        anyOk = true;
+        const { boundChar, list } = r.value;
+        for (const it of list) {
+          const titleTc = String(it.kpi_title_chi || it.kpi_title || '').trim();
+          const titleEn = String(it.kpi_title || it.kpi_title_chi || '').trim();
+          if (!titleTc && !titleEn) continue;
+          const rawImg = String(it.kpi_noticeimageurl || '').trim();
+          const refNo = String(it.kpi_referenceno || '').trim();
+          const dedupKey = rawImg || refNo || titleTc;
+          const prev = byKey.get(dedupKey);
+          if (prev) {
+            if (!prev.bounds.includes(boundChar)) prev.bounds.push(boundChar);
+            continue;
+          }
+          let pdfUrl = '';
+          if (rawImg) {
+            pdfUrl = /^https?:\/\//i.test(rawImg)
+              ? rawImg.replace(/^http:\/\//i, 'https://')
+              : `${HK_CONFIG.kmbNoticePdfBase}${encodeURIComponent(rawImg)}`;
+          }
+          const cls = classifyHkNoticeCategory(titleTc, titleEn, false);
+          byKey.set(dedupKey, {
+            id: `kmb-${dedupKey}`,
+            source: isLwb ? 'LWB' : 'KMB',
+            cat: cls.cat,
+            severe: cls.severe,
+            titleTc,
+            titleEn,
+            descTc: '',
+            descEn: '',
+            date: '',
+            refNo,
+            url: pdfUrl,
+            bounds: [boundChar]
+          });
+        }
+      }
+      if (!anyOk) throw new Error('KMB notices fetch failed');
+      return Array.from(byKey.values());
+    }
+
+    function lookupCtbNoticesForRoute(routeNum) {
+      const idx = state.ctbNoticesIndex;
+      if (!idx || !idx.routes || !idx.items) return [];
+      const keys = idx.routes[String(routeNum || '').trim().toUpperCase()] || [];
+      const out = [];
+      for (const k of keys) {
+        const rec = idx.items[k];
+        if (!Array.isArray(rec)) continue;
+        const [date, titleTc, titleEn, url] = rec;
+        const cls = classifyHkNoticeCategory(titleTc, titleEn, false);
+        out.push({
+          id: `ctb-${k}`,
+          source: 'CTB',
+          cat: cls.cat,
+          severe: cls.severe,
+          titleTc: titleTc || titleEn || '',
+          titleEn: titleEn || titleTc || '',
+          descTc: '',
+          descEn: '',
+          date: date || '',
+          refNo: '',
+          url: url || '',
+          bounds: ['O', 'I']
+        });
+      }
+      return out;
+    }
+
+    async function fetchNoticesForRoute(route, force = false) {
+      if (!route || !route.id) return null;
+      const existing = state.routeNoticesByRoute[route.id];
+      if (!force && existing && !existing.loading && !existing.error && (Date.now() - existing.fetchedAt) < HK_CONFIG.noticesCacheMs) {
+        return existing;
+      }
+
+      state.routeNoticesByRoute[route.id] = {
+        fetchedAt: existing ? existing.fetchedAt : 0,
+        loading: true,
+        error: false,
+        notices: existing ? existing.notices : [],
+        ctbSyncedAt: existing ? existing.ctbSyncedAt : ''
+      };
+      updateRouteNoticeBtnInDom(route);
+      if (state.noticesModal.open && state.noticesModal.routeId === route.id) renderRouteNoticesModal();
+
+      const hasKmb = route.op === 'KMB' || route.op === 'LWB' || route.op === 'JOINT';
+      const isLwb = route.op === 'LWB' || (Array.isArray(route.ops) && route.ops.includes('LWB'));
+      const hasCtb = route.op === 'CTB' || route.op === 'JOINT';
+      const hasInbound = Array.isArray(route.directions) && route.directions.some(d => d.kmbDir === 'I' || d.dirId === 1);
+
+      const tasks = [];
+      if (hasKmb) {
+        tasks.push(fetchKmbNoticesForRoute(route.number, hasInbound, isLwb).then(list => ({ kind: 'kmb', list })));
+      }
+      if (hasCtb) {
+        tasks.push(ensureCtbNoticesLoaded(force).then(() => ({ kind: 'ctb', list: lookupCtbNoticesForRoute(route.number) })));
+      }
+      tasks.push(fetchTdSpecialTrafficNews(force).then(items => ({ kind: 'td', list: matchTdStnForRoute(items, route.number) })));
+
+      const results = await Promise.allSettled(tasks);
+      const merged = [];
+      let operatorOk = false;
+      for (const r of results) {
+        if (r.status === 'fulfilled') {
+          if (r.value.kind === 'kmb' || r.value.kind === 'ctb') operatorOk = true;
+          merged.push(...r.value.list);
+        }
+      }
+
+      // Sort: TD urgent alerts -> severe -> newest date -> KMB/CTB order
+      merged.sort((a, b) => {
+        const pA = a.source === 'TD' ? 0 : (a.severe ? 1 : 2);
+        const pB = b.source === 'TD' ? 0 : (b.severe ? 1 : 2);
+        if (pA !== pB) return pA - pB;
+        if (a.date && b.date && a.date !== b.date) return b.date.localeCompare(a.date);
+        return 0;
+      });
+
+      const entry = {
+        fetchedAt: Date.now(),
+        loading: false,
+        error: !operatorOk && merged.length === 0,
+        notices: merged,
+        ctbSyncedAt: (hasCtb && state.ctbNoticesIndex && state.ctbNoticesIndex.generatedAt) ? state.ctbNoticesIndex.generatedAt : ''
+      };
+      state.routeNoticesByRoute[route.id] = entry;
+      updateRouteNoticeBtnInDom(route);
+      if (state.noticesModal.open && state.noticesModal.routeId === route.id) renderRouteNoticesModal();
+      return entry;
+    }
+
+    function renderRouteNoticeBtnHtml(route) {
+      if (!route) return '';
+      const ns = state.routeNoticesByRoute[route.id];
+      const list = (ns && Array.isArray(ns.notices)) ? ns.notices : [];
+      const count = list.length;
+      const loading = Boolean(ns && ns.loading && count === 0);
+      const hasSevere = list.some(n => n && n.severe);
+      const btnTone = count > 0
+        ? (hasSevere
+          ? 'bg-rose-500/15 border-rose-500/45 text-rose-700 dark:text-rose-300'
+          : 'bg-amber-500/15 border-amber-500/45 text-amber-700 dark:text-amber-300')
+        : 'theme-muted-btn text-slate-600 dark:text-slate-300';
+      const badgeTone = hasSevere
+        ? 'bg-rose-500 text-white'
+        : 'bg-amber-500 text-slate-950';
+      return `
+        <button type="button" onclick="openRouteNoticesModal(event)"
+                class="shrink-0 inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full border text-[10px] font-extrabold active:scale-95 transition ${btnTone}">
+          <svg class="w-3 h-3 shrink-0" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24" aria-hidden="true">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M10.34 15.84c-.688-.06-1.386-.09-2.09-.09H7.5a4.5 4.5 0 110-9h.75c.704 0 1.402-.03 2.09-.09m0 9.18c.253.962.584 1.892.985 2.783.247.55.06 1.21-.463 1.511l-.657.38c-.551.318-1.26.117-1.527-.461a20.845 20.845 0 01-1.44-4.282m3.102.069a18.03 18.03 0 01-.59-4.59c0-1.586.205-3.124.59-4.59m0 9.18a23.848 23.848 0 018.835 2.535M10.34 6.66a23.847 23.847 0 008.835-2.535m0 0A23.74 23.74 0 0018.795 3m.38 1.125a23.91 23.91 0 011.014 5.395m-1.014 8.855c-.118.38-.245.754-.38 1.125m.38-1.125a23.91 23.91 0 001.014-5.395m0-3.46c.495.413.811 1.035.811 1.73 0 .695-.316 1.317-.811 1.73m0-3.46a24.347 24.347 0 010 3.46"/>
+          </svg>
+          <span>${escapeHtml(t('notices_btn'))}</span>
+          ${count > 0
+            ? `<span class="px-1.5 py-0 rounded-full text-[10px] font-extrabold leading-4 tabular-nums ${badgeTone}">${count}</span>`
+            : (loading ? '<span class="w-2.5 h-2.5 rounded-full border border-current border-t-transparent animate-spin opacity-70"></span>' : '')}
+        </button>`;
+    }
+
+    function updateRouteNoticeBtnInDom(route) {
+      if (!route || state.activeRouteId !== route.id) return;
+      const slot = document.getElementById('route-notice-btn-slot');
+      if (slot) slot.innerHTML = renderRouteNoticeBtnHtml(route);
+    }
+
+    function openRouteNoticesModal(event) {
+      if (event) event.stopPropagation();
+      const route = getRouteById(state.activeRouteId);
+      if (!route) return;
+      state.noticesModal = { open: true, routeId: route.id };
+      const m = document.getElementById('notices-modal');
+      if (m) m.classList.remove('hidden');
+      const existing = state.routeNoticesByRoute[route.id];
+      if (!existing || existing.error) {
+        fetchNoticesForRoute(route, true);
+      }
+      renderRouteNoticesModal();
+    }
+
+    function closeRouteNoticesModal() {
+      state.noticesModal.open = false;
+      const m = document.getElementById('notices-modal');
+      if (m) m.classList.add('hidden');
+    }
+
+    function refreshRouteNoticesModal() {
+      const route = getRouteById(state.noticesModal.routeId || state.activeRouteId);
+      if (route) fetchNoticesForRoute(route, true);
+    }
+
+    function formatCtbSyncedShort(isoStr) {
+      if (!isoStr) return '';
+      const d = new Date(isoStr);
+      if (Number.isNaN(d.getTime())) return '';
+      try {
+        const parts = new Intl.DateTimeFormat('en-GB', {
+          timeZone: 'Asia/Hong_Kong', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false
+        }).formatToParts(d);
+        const p = {};
+        parts.forEach(x => { p[x.type] = x.value; });
+        return `${p.month}/${p.day} ${p.hour}:${p.minute}`;
+      } catch {
+        return isoStr.slice(5, 16).replace('T', ' ');
+      }
+    }
+
+    function renderRouteNoticesModal() {
+      const sheet = document.getElementById('notices-sheet');
+      if (!sheet || !state.noticesModal.open) return;
+      const route = getRouteById(state.noticesModal.routeId || state.activeRouteId);
+      if (!route) return;
+
+      const ns = state.routeNoticesByRoute[route.id] || { loading: true, error: false, notices: [], ctbSyncedAt: '' };
+      const notices = Array.isArray(ns.notices) ? ns.notices : [];
+      const opLabel = getOperatorDisplayName(route.op, route.ops);
+      const footerSourceText = route.op === 'JOINT'
+        ? t('notices_footer_joint')
+        : (route.op === 'CTB' ? t('notices_footer_ctb') : t('notices_footer_kmb'));
+      const ctbSyncShort = formatCtbSyncedShort(ns.ctbSyncedAt);
+
+      let bodyHtml = '';
+      if (ns.loading && notices.length === 0) {
+        bodyHtml = `
+          <div class="flex flex-col items-center justify-center py-12 px-6 text-center">
+            <div class="w-7 h-7 rounded-full border-2 border-t-transparent animate-spin accent-border-strong mb-3"></div>
+            <div class="text-xs font-semibold text-slate-500 dark:text-slate-400">${escapeHtml(t('notices_loading'))}</div>
+          </div>`;
+      } else if (ns.error && notices.length === 0) {
+        bodyHtml = `
+          <div class="py-10 px-6 text-center space-y-3">
+            <div class="text-2xl">⚠️</div>
+            <div class="text-sm font-bold text-slate-700 dark:text-slate-200">${escapeHtml(t('notices_error_title'))}</div>
+            <button type="button" onclick="refreshRouteNoticesModal()" class="accent-bg px-4 py-2 rounded-xl text-xs font-bold active:scale-95 transition">${escapeHtml(t('notices_retry'))}</button>
+          </div>`;
+      } else if (notices.length === 0) {
+        bodyHtml = `
+          <div class="py-12 px-4 text-center space-y-2">
+            <div class="w-12 h-12 mx-auto rounded-full bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 flex items-center justify-center text-2xl font-bold">✓</div>
+            <div class="text-sm font-extrabold text-slate-800 dark:text-slate-100">${escapeHtml(t('notices_empty_title'))}</div>
+            <p class="text-xs text-slate-500 dark:text-slate-400 leading-relaxed max-w-xs mx-auto">${escapeHtml(t('notices_empty_desc'))}</p>
+          </div>`;
+      } else {
+        bodyHtml = `
+          <div class="space-y-2.5 py-0.5">
+            ${notices.map(n => {
+              const title = locText(n.titleTc, n.titleEn);
+              const desc = locText(n.descTc, n.descEn);
+              const catLabel = t('notice_cat_' + (n.cat || 'general'));
+              const srcMap = {
+                KMB: { lbl: t('notices_source_kmb'), cls: 'bg-red-500/15 text-red-700 dark:text-red-300' },
+                LWB: { lbl: t('notices_source_lwb'), cls: 'bg-orange-500/15 text-orange-700 dark:text-orange-300' },
+                CTB: { lbl: t('notices_source_ctb'), cls: 'bg-amber-400/20 text-amber-800 dark:text-amber-300' },
+                TD:  { lbl: t('notices_source_td'),  cls: 'bg-rose-500/20 text-rose-700 dark:text-rose-300' }
+              };
+              const srcInfo = srcMap[n.source] || srcMap.KMB;
+              const catCls = n.severe
+                ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                : (n.cat === 'service'
+                  ? 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
+                  : 'theme-muted text-slate-600 dark:text-slate-300');
+              const boundTag = (Array.isArray(n.bounds) && n.bounds.length === 1 && route.directions && route.directions.length > 1)
+                ? `<span class="px-2 py-0.5 rounded-md theme-muted text-[10px] font-bold text-slate-500 dark:text-slate-400">${escapeHtml(n.bounds[0] === 'O' ? t('notices_bound_o') : t('notices_bound_i'))}</span>`
+                : '';
+              const metaParts = [];
+              if (n.date) metaParts.push(n.date);
+              if (n.refNo) metaParts.push(n.refNo);
+              const safeUrl = /^https?:\/\//i.test(String(n.url || '')) ? n.url : '';
+              return `
+                <article class="theme-card rounded-2xl border p-3.5 space-y-2 ${n.severe ? 'border-rose-500/45' : 'border-amber-500/35'}">
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <span class="px-2 py-0.5 rounded-md text-[10px] font-extrabold ${srcInfo.cls}">${escapeHtml(srcInfo.lbl)}</span>
+                    <span class="px-2 py-0.5 rounded-md text-[10px] font-extrabold ${catCls}">${escapeHtml(catLabel)}</span>
+                    ${boundTag}
+                  </div>
+                  <h3 class="text-sm font-extrabold text-slate-900 dark:text-white leading-snug break-words">${escapeHtml(title)}</h3>
+                  ${desc ? `<p class="text-xs text-slate-700 dark:text-slate-300 leading-relaxed whitespace-pre-line break-words">${escapeHtml(desc)}</p>` : ''}
+                  <div class="pt-1 flex items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+                    <span class="truncate tabular-nums">${escapeHtml(metaParts.join(' · '))}</span>
+                    ${safeUrl ? `<a href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer" class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg accent-soft-bg accent-border border accent-text text-[11px] font-extrabold shrink-0 active:scale-95 transition">${escapeHtml(t('notices_open_pdf'))} ↗</a>` : ''}
+                  </div>
+                </article>`;
+            }).join('')}
+          </div>`;
+      }
+
+      sheet.innerHTML = `
+        <div class="w-full pt-2.5 pb-1 flex justify-center shrink-0"><div class="w-10 h-1 rounded-full bg-slate-400/50 dark:bg-slate-500/60"></div></div>
+        <div class="px-4 pt-1 pb-3 border-b theme-border shrink-0">
+          <div class="flex items-start justify-between gap-2.5">
+            <div class="flex items-center gap-2.5 min-w-0">
+              ${renderRouteBadgeHtml(route.number, route.op, route.ops, route.color, route.textColor, 'min-w-[48px] h-10 text-sm')}
+              <div class="min-w-0">
+                <div class="flex items-center gap-1.5 min-w-0">
+                  <h2 class="text-sm font-extrabold text-slate-900 dark:text-white truncate">${escapeHtml(t('notices_title'))}</h2>
+                  ${notices.length > 0 ? `<span class="shrink-0 px-1.5 py-0.5 rounded-full bg-amber-500/20 text-amber-700 dark:text-amber-300 text-[10px] font-extrabold tabular-nums">${notices.length}</span>` : ''}
+                </div>
+                <div class="text-[11px] text-slate-500 dark:text-slate-400 truncate mt-0.5">${escapeHtml(opLabel)}</div>
+              </div>
+            </div>
+            <div class="flex items-center gap-1.5 shrink-0">
+              <button type="button" onclick="refreshRouteNoticesModal()"
+                      class="theme-muted-btn w-8 h-8 rounded-full border accent-text flex items-center justify-center text-sm font-bold active:scale-90 transition ${ns.loading ? 'animate-spin' : ''}"
+                      aria-label="${escapeHtml(t('notices_refresh'))}">↻</button>
+              <button type="button" onclick="closeRouteNoticesModal()"
+                      class="theme-muted-btn w-8 h-8 rounded-full border text-slate-600 dark:text-slate-300 flex items-center justify-center text-sm font-bold active:scale-90 transition"
+                      aria-label="Close">✕</button>
+            </div>
+          </div>
+        </div>
+        ${notices.length > 0 ? `
+          <div class="theme-muted px-4 py-1.5 border-b theme-border flex items-center justify-between text-[11px] text-slate-600 dark:text-slate-300 shrink-0">
+            <span class="font-bold">${escapeHtml(t('notices_count_summary').replace('{n}', String(notices.length)))}</span>
+            ${ctbSyncShort ? `<span class="text-[10px] opacity-80 tabular-nums">${escapeHtml(t('notices_ctb_synced').replace('{t}', ctbSyncShort))}</span>` : ''}
+          </div>` : ''}
+        <div data-scroll-area class="flex-1 overflow-y-auto px-4 py-3">${bodyHtml}</div>
+        <div class="theme-muted px-4 py-2.5 border-t theme-border text-[10px] text-slate-500 dark:text-slate-400 shrink-0" style="padding-bottom: max(var(--sab), 10px);">
+          ${escapeHtml(footerSourceText)}
+        </div>`;
+    }
+
+    /**
      * 14. NAVIGATION, PWA INSTALL GUIDE, GPS & USER ACTIONS
      */
     let toastTimer = null;
@@ -4052,6 +4580,7 @@
       }, 60);
 
       fetchActiveStopLiveEta(true);
+      fetchNoticesForRoute(route, false);
       startActiveRoutePolling();
     }
 
@@ -4059,6 +4588,7 @@
       stopLivePolling();
       closeTimetableModal();
       closeStopBoardModal();
+      closeRouteNoticesModal();
       state.activeRouteId = null;
       state.loadingRouteId = null;
       state.routeLoadError = false;
@@ -4236,6 +4766,7 @@
       state.prefs.lang = lang; savePrefs(); updateChromeUI(); renderPanel({ preserveScroll: true });
       if (state.timetableModal.open) renderTimetableModal();
       if (state.stopBoardModal.open) renderStopBoardModal();
+      if (state.noticesModal.open) renderRouteNoticesModal();
       if (state.activeRouteId) {
         const route = getRouteById(state.activeRouteId);
         if (route) updateMapStatusPill(route.directions[state.directionIdx]);
@@ -5181,12 +5712,12 @@
             ${variantSwitcherHtml}
 
             <div class="flex items-center justify-between gap-2 pt-0.5">
-              <div class="flex items-center gap-1.5 min-w-0 overflow-x-auto no-scrollbar">
+              <div class="flex items-center gap-1.5 min-w-0">
                 <span class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[10px] font-extrabold shrink-0">
                   <span class="live-dot w-1.5 h-1.5 rounded-full bg-emerald-500"></span>
-                  <span>${escapeHtml(t('official_live_pill'))}</span>
+                  <span>${escapeHtml(t('official_live_pill_short'))}</span>
                 </span>
-                ${hasCsdiPath ? `<span class="px-2 py-0.5 rounded-full theme-muted text-slate-500 dark:text-slate-400 text-[10px] font-bold shrink-0">🗺️ ${escapeHtml(t('official_csdi_pill'))}</span>` : ''}
+                <span id="route-notice-btn-slot" class="shrink-0">${renderRouteNoticeBtnHtml(route)}</span>
               </div>
               <button type="button" onclick="refreshActiveRouteLive()" class="accent-text text-[11px] font-bold hover:underline shrink-0">↻ ${escapeHtml(t('refresh_eta'))}</button>
             </div>

@@ -25,6 +25,8 @@ import concurrent.futures
 import csv
 import datetime
 import gzip
+import hashlib
+import html as html_lib
 import http.client
 import io
 import json
@@ -1876,13 +1878,162 @@ def extract_search_keywords(directions):
     return " ".join(tokens)[:220]
 
 
+CTB_NOTICE_HOST = "mobile.citybus.com.hk"
+CTB_NOTICE_ROW_RE = re.compile(
+    r"window\.open\(['\"](https?://[^'\"]+)['\"]\).*?<font[^>]*>([^<]+)</font><br\s*/?>\s*(.*?)\s*</td>",
+    re.S | re.I,
+)
+
+
+def _ctb_notice_get_html(path, retries=2):
+    """Fetch HTML from mobile.citybus.com.hk using thread-local keep-alive HTTPS connection."""
+    last_err = None
+    for attempt in range(retries):
+        conn = getattr(_tls, "ctb_notice_conn", None)
+        try:
+            if conn is None:
+                conn = http.client.HTTPSConnection(CTB_NOTICE_HOST, timeout=12, context=_ssl_ctx)
+                _tls.ctb_notice_conn = conn
+            conn.request("GET", path, headers={"User-Agent": BROWSER_UA, "Accept-Encoding": "gzip"})
+            resp = conn.getresponse()
+            raw = resp.read()
+            if resp.status == 200:
+                if resp.getheader("Content-Encoding", "").lower() == "gzip":
+                    raw = gzip.decompress(raw)
+                return raw.decode("utf-8", errors="replace")
+            last_err = RuntimeError(f"HTTP {resp.status}")
+        except Exception as e:
+            last_err = e
+            try:
+                if conn:
+                    conn.close()
+            except Exception:
+                pass
+            _tls.ctb_notice_conn = None
+        if attempt < retries - 1:
+            time.sleep(0.4 * (attempt + 1))
+    return ""
+
+
+def _parse_ctb_notice_html(body):
+    """Parse notice rows [(notice_key, date_str, title, https_url)] from Citybus getnotice.php HTML."""
+    out = []
+    if not body or "noticeitemlist" not in body:
+        return out
+    seen_keys = set()
+    for m in CTB_NOTICE_ROW_RE.finditer(body):
+        raw_url = html_lib.unescape(m.group(1).strip())
+        if raw_url.startswith("http://"):
+            raw_url = "https://" + raw_url[7:]
+        dt = html_lib.unescape(m.group(2).strip())
+        title = re.sub(r"<[^>]+>", "", m.group(3))
+        title = re.sub(r"\s+", " ", html_lib.unescape(title)).strip()
+        if not title:
+            continue
+        # Key by PDF filename (e.g. E202601803a03.pdf) so TC & EN pair cleanly and shared notices deduplicate
+        pdf_m = re.search(r"/([^/?#]+\.(?:pdf|jpg|jpeg|png|html?))(?:[?#]|$)", raw_url, re.I)
+        nkey = pdf_m.group(1) if pdf_m else hashlib.md5(raw_url.encode("utf-8")).hexdigest()[:12]
+        if nkey in seen_keys:
+            continue
+        seen_keys.add(nkey)
+        out.append((nkey, dt, title, raw_url))
+    return out
+
+
+def fetch_ctb_notices_for_routes(route_nums):
+    """Fetch bilingual (TC + EN) Citybus passenger notices for all CTB/JOINT routes."""
+    rnums = sorted(set(str(r).strip().upper() for r in route_nums if r))
+    log(f"Fetching Citybus (CTB) passenger notices for {len(rnums)} routes...")
+    t_start = time.time()
+
+    items_map = {}   # nkey -> [date, titleTc, titleEn, url]
+    routes_map = {}  # rnum -> [nkey, ...]
+    ok_routes = 0
+
+    def fetch_one(rn):
+        q_rn = urllib.parse.quote(rn, safe="")
+        tc_html = _ctb_notice_get_html(f"/nwp3/getnotice.php?id={q_rn}&syscode=ctb&l=0")
+        tc_rows = _parse_ctb_notice_html(tc_html)
+        if not tc_rows:
+            return rn, bool(tc_html), [], {}
+        en_html = _ctb_notice_get_html(f"/nwp3/getnotice.php?id={q_rn}&syscode=ctb&l=1")
+        en_rows = _parse_ctb_notice_html(en_html)
+        en_by_key = {k: title for k, _, title, _ in en_rows}
+        return rn, True, tc_rows, en_by_key
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=10) as ex:
+        for rn, got_resp, tc_rows, en_by_key in ex.map(fetch_one, rnums):
+            if got_resp:
+                ok_routes += 1
+            if not tc_rows:
+                continue
+            r_keys = []
+            for nkey, dt, title_tc, url in tc_rows:
+                title_en = en_by_key.get(nkey) or title_tc
+                if nkey not in items_map:
+                    items_map[nkey] = [dt, title_tc, title_en, url]
+                elif items_map[nkey][2] == items_map[nkey][1] and title_en != title_tc:
+                    items_map[nkey][2] = title_en
+                r_keys.append(nkey)
+            if r_keys:
+                routes_map[rn] = r_keys
+
+    now_hk = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8)))
+    payload = {
+        "generatedAt": now_hk.isoformat(timespec="seconds"),
+        "count": len(items_map),
+        "routesCovered": len(routes_map),
+        "items": items_map,
+        "routes": routes_map,
+    }
+    log(
+        f"  CTB notices loaded in {time.time() - t_start:.1f}s: "
+        f"{len(items_map)} unique notices across {len(routes_map)}/{len(rnums)} routes (ok={ok_routes})"
+    )
+    return payload, ok_routes
+
+
+def write_ctb_notices_json(out_dir, route_nums=None):
+    """Fetch & write compact deduplicated data/ctb_notices.json (preserving prior file on complete outage)."""
+    os.makedirs(out_dir, exist_ok=True)
+    target_path = os.path.join(out_dir, "ctb_notices.json")
+
+    if not route_nums:
+        summary_path = os.path.join(out_dir, "routes_summary.json")
+        if os.path.isfile(summary_path):
+            with open(summary_path, encoding="utf-8") as f:
+                summary = json.load(f)
+            route_nums = [r["n"] for r in summary if r.get("op") in ("CTB", "JOINT")]
+        else:
+            raw = http_get_json(CTB_ROUTE_URL).get("data", [])
+            route_nums = [r.get("route", "").strip() for r in raw if r.get("route")]
+
+    payload, ok_routes = fetch_ctb_notices_for_routes(route_nums)
+    if ok_routes == 0 and os.path.isfile(target_path):
+        log("  WARNING: All CTB notice requests failed; preserving existing ctb_notices.json")
+        return False
+
+    tmp_path = target_path + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, separators=(",", ":"))
+    os.replace(tmp_path, target_path)
+    return True
+
+
 def main():
     parser = argparse.ArgumentParser(description="Build HKBus Live static JSON datasets")
     parser.add_argument("--out-dir", default="data", help="Output directory (default: data)")
+    parser.add_argument("--notices-only", action="store_true", help="Only refresh Citybus ctb_notices.json (fast mode)")
     args = parser.parse_args()
 
     t0 = time.time()
     out_dir = os.path.abspath(args.out_dir)
+
+    if args.notices_only:
+        ok = write_ctb_notices_json(out_dir)
+        log(f"CTB notices-only refresh finished in {time.time() - t0:.1f}s (ok={ok})")
+        return
+
     routes_dir = os.path.join(out_dir, "routes")
     os.makedirs(routes_dir, exist_ok=True)
 
@@ -2387,6 +2538,13 @@ def main():
 
     with open(os.path.join(out_dir, "stop_routes_map.json"), "w", encoding="utf-8") as f:
         json.dump(stop_routes_map, f, ensure_ascii=False, separators=(",", ":"))
+
+    # Stage 6: Fetch Citybus (CTB + Joint) bilingual passenger notices into compact ctb_notices.json
+    ctb_notice_rnums = [r["number"] for r in built_routes if r["op"] in ("CTB", "JOINT")]
+    try:
+        write_ctb_notices_json(out_dir, ctb_notice_rnums)
+    except Exception as e:
+        log(f"  WARNING: CTB notices scrape failed ({e}); continuing build")
 
     now_hk = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8)))
     meta = {
