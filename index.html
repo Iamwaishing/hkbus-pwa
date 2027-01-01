@@ -415,6 +415,23 @@
     .ptr-ready-pop {
       animation: ptrPop 0.22s cubic-bezier(0.34, 1.56, 0.64, 1);
     }
+
+    @keyframes gaProgressFill {
+      from { width: 0%; }
+      to { width: 100%; }
+    }
+    .ga-progress-active {
+      animation: gaProgressFill 6s linear forwards;
+    }
+    .ga-progress-paused {
+      animation-play-state: paused !important;
+    }
+    .ga-clamp-2 {
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+    }
   </style>
 </head>
 
@@ -664,6 +681,11 @@
     <div id="notices-sheet" class="tt-sheet-enter theme-card w-full sm:max-w-lg max-h-[84vh] rounded-t-[28px] sm:rounded-3xl border-t sm:border shadow-2xl flex flex-col overflow-hidden"></div>
   </div>
 
+  <!-- Territory-Wide Bus & Transport Department Announcements Modal (全港巴士及運輸署公告) -->
+  <div id="global-ann-modal" class="hidden fixed inset-0 z-[1140] bg-slate-950/60 backdrop-blur-[3px] flex items-end sm:items-center justify-center sm:p-4" onclick="if(event.target===this) closeGlobalAnnModal()">
+    <div id="global-ann-sheet" class="tt-sheet-enter theme-card w-full sm:max-w-lg max-h-[86vh] rounded-t-[28px] sm:rounded-3xl border-t sm:border shadow-2xl flex flex-col overflow-hidden"></div>
+  </div>
+
   <!-- ==================== APPLICATION LOGIC ==================== -->
   <script>
     /**
@@ -676,8 +698,20 @@
       kmbNoticeBase: 'https://search.kmb.hk/KMBWebSite/Function/FunctionRequest.ashx',
       kmbNoticePdfBase: 'https://search.kmb.hk/KMBWebSite/AnnouncementPicture.ashx?url=',
       tdStnUrl: 'https://resource.data.one.gov.hk/td/en/specialtrafficnews.xml',
+      tdPressTcUrl: 'https://www.td.gov.hk/filemanager/rss/tc/press_release.xml',
+      tdPressEnUrl: 'https://www.td.gov.hk/filemanager/rss/en/press_release.xml',
+      tdNoticesTcUrl: 'https://www.td.gov.hk/filemanager/rss/tc/traffic_notices.xml',
+      tdNoticesEnUrl: 'https://www.td.gov.hk/filemanager/rss/en/traffic_notices.xml',
+      tdStnWebTcUrl: 'https://www.td.gov.hk/tc/special_news/spnews.htm',
+      tdStnWebEnUrl: 'https://www.td.gov.hk/en/special_news/spnews.htm',
+      kmbFareLookupUrl: 'https://app.kmb.hk/app1933/fare_increment/',
+      ctbFareLookupUrl: 'https://www.citybus.com.hk/app/newfare/',
       etaCacheMs: 20000,
       noticesCacheMs: 5 * 60 * 1000,
+      globalAnnCacheMs: 10 * 60 * 1000,
+      globalAnnBannerMaxAgeDays: 10,
+      globalAnnBannerMaxItems: 5,
+      globalAnnRotateMs: 6000,
       livePollIntervalMs: 20000,
       maxRenderedRoutes: 90,
       maxNearbyItems: 50,
@@ -1169,6 +1203,39 @@
         update_banner_sub: '已於背景檢查完畢，隨時可套用',
         update_banner_btn: '立即更新',
         update_banner_dismissed: '已暫時收起，可隨時於設定頁檢查更新',
+        ga_modal_title: '全港巴士及運輸署公告',
+        ga_modal_sub: '政府運輸署官方即時公告 · 點按查閱原文及查價連結',
+        ga_tab_global: '重要公告',
+        ga_tab_td_notices: '巴士交通通告',
+        ga_cat_urgent: '實時特別交通',
+        ga_cat_fare: '票價調整',
+        ga_cat_weather: '惡劣天氣',
+        ga_cat_event: '特別交通安排',
+        ga_cat_general: '運輸署公告',
+        ga_cat_td_notice: '交通通告',
+        ga_banner_tap_hint: '點擊睇詳情',
+        ga_banner_fare_hint: '含九巴／城巴查價連結',
+        ga_dismissed_toast: '已隱藏此則通知（可隨時於設定頁恢復顯示）',
+        ga_restored_toast: '已恢復顯示全部頂部總通知',
+        ga_hidden_bar: '已於頂部隱藏 {n} 則通知',
+        ga_restore_btn: '全部恢復',
+        ga_loading: '載入運輸署官方公告中...',
+        ga_error_title: '暫時未能載入運輸署公告',
+        ga_empty_global: '暫時未有全港巴士重要公告',
+        ga_empty_global_desc: '現時未有影響全港巴士路線嘅票價調整、特別交通或惡劣天氣公告。',
+        ga_empty_td_notices: '暫時未有最新巴士交通通告',
+        ga_empty_td_notices_desc: '運輸署最新 20 則交通通告中暫無巴士相關項目。',
+        ga_link_gov_press: '政府新聞公報原文',
+        ga_link_td_notice: '運輸署通告原文',
+        ga_link_td_stn: '運輸署特別交通消息',
+        ga_link_kmb_fare: '九巴／龍運新收費查詢',
+        ga_link_ctb_fare: '城巴新收費查詢',
+        ga_footer_source: '資料來源：運輸署新聞公報 RSS、交通通告 RSS 及特別交通消息（全官方免後端直連）',
+        ga_settings_title: '全港巴士及運輸署總通知',
+        ga_settings_sub_count: '現有 {n} 則重要公告 · {m} 則巴士交通通告',
+        ga_settings_sub_hidden: '（頂部橫幅已隱藏 {h} 則）',
+        ga_settings_view_btn: '查看公告',
+        ga_settings_reset_btn: '重開橫幅',
         data_notice: '零廣告 · 零帳號 · 純 OpenStreetMap ＋ data.gov.hk 官方實時到站 ＋ CSDI 道路幾何。'
       },
       'en-HK': {
@@ -1408,6 +1475,39 @@
         update_banner_sub: 'Ready to apply whenever you like',
         update_banner_btn: 'Update',
         update_banner_dismissed: 'Hidden for now — update anytime in Settings',
+        ga_modal_title: 'HK Bus & TD Announcements',
+        ga_modal_sub: 'Official Transport Department live feeds · Tap for links & fare tools',
+        ga_tab_global: 'Key Alerts',
+        ga_tab_td_notices: 'TD Bus Notices',
+        ga_cat_urgent: 'Live Traffic Alert',
+        ga_cat_fare: 'Fare Adjustment',
+        ga_cat_weather: 'Severe Weather',
+        ga_cat_event: 'Special Traffic',
+        ga_cat_general: 'TD Announcement',
+        ga_cat_td_notice: 'Traffic Notice',
+        ga_banner_tap_hint: 'Tap for details',
+        ga_banner_fare_hint: 'Incl. KMB & Citybus fare lookup',
+        ga_dismissed_toast: 'Announcement hidden (restore anytime in Settings)',
+        ga_restored_toast: 'All top announcements restored',
+        ga_hidden_bar: '{n} announcement(s) hidden on Nearby banner',
+        ga_restore_btn: 'Restore all',
+        ga_loading: 'Loading official TD announcements...',
+        ga_error_title: 'Unable to load TD announcements',
+        ga_empty_global: 'No Major Bus Announcements',
+        ga_empty_global_desc: 'There are currently no territory-wide bus fare, special traffic, or severe weather announcements.',
+        ga_empty_td_notices: 'No Recent Bus Traffic Notices',
+        ga_empty_td_notices_desc: 'None of the latest 20 TD traffic notices are bus-related.',
+        ga_link_gov_press: 'GovHK Press Release',
+        ga_link_td_notice: 'TD Traffic Notice',
+        ga_link_td_stn: 'TD Special Traffic News',
+        ga_link_kmb_fare: 'KMB / LWB Fare Lookup',
+        ga_link_ctb_fare: 'Citybus Fare Lookup',
+        ga_footer_source: 'Sources: TD Press Releases RSS, Traffic Notices RSS & Special Traffic News (direct official feeds)',
+        ga_settings_title: 'Territory-Wide Bus & TD Alerts',
+        ga_settings_sub_count: '{n} key alert(s) · {m} TD bus notice(s)',
+        ga_settings_sub_hidden: ' ({h} hidden on banner)',
+        ga_settings_view_btn: 'View Alerts',
+        ga_settings_reset_btn: 'Restore Banner',
         data_notice: 'Zero Ads · Zero Account · OpenStreetMap + data.gov.hk Official Live ETAs + CSDI Waypoints.'
       }
     };
@@ -1860,19 +1960,39 @@
       tdStnCache: null,         // { fetchedAt, items: [...] }
       routeNoticesByRoute: {},  // routeId -> { fetchedAt, loading, error, notices: [...], ctbSyncedAt }
 
+      // Territory-wide global announcements (TD Press Releases + TD Special Traffic News + TD Bus Traffic Notices)
+      globalAnn: {
+        loading: false,
+        error: false,
+        fetchedAt: 0,
+        items: [],           // Key territory-wide announcements (carousel + drawer tab 1)
+        trafficNotices: [],  // Latest bus-related TD Traffic Notices (drawer tab 2)
+        activeIdx: 0,
+        dismissedIds: loadArrayStorage('hkbus_dismissed_ann_v1')
+      },
+
       // Modals
       timetableModal: { open: false, routeId: null, dirIdx: 0, stopId: null, dayTab: 'wk' },
       stopBoardModal: { open: false, stop: null, items: [], loading: false },
       noticesModal: { open: false, routeId: null },
+      globalAnnModal: { open: false, tab: 'global', focusId: null },
 
       // Timers
       livePollTimer: null,
+      globalAnnTimer: null,
       lastRenderedViewKey: null
     };
 
     function savePrefs() { try { localStorage.setItem('hkbus_prefs_v1', JSON.stringify(state.prefs)); } catch {} }
     function saveBookmarks() { try { localStorage.setItem('hkbus_saved_v1', JSON.stringify(state.savedStops)); } catch {} }
     function saveRecentRoutes() { try { localStorage.setItem('hkbus_recent_v1', JSON.stringify(state.recentRouteIds)); } catch {} }
+    function saveDismissedGlobalAnn() {
+      try {
+        const trimmed = (state.globalAnn.dismissedIds || []).slice(-80);
+        state.globalAnn.dismissedIds = trimmed;
+        localStorage.setItem('hkbus_dismissed_ann_v1', JSON.stringify(trimmed));
+      } catch {}
+    }
 
     function recordRecentRoute(routeId) {
       if (!routeId) return;
@@ -4099,6 +4219,666 @@
     }
 
     /**
+     * 13C. TERRITORY-WIDE BUS & TRANSPORT DEPARTMENT ANNOUNCEMENTS (頂部總通知 + 公告抽屜)
+     * Direct official CORS feeds (zero backend):
+     *  - TD Press Releases RSS (tc/en) -> fare adjustments, major events, weather & public transport
+     *  - TD Special Traffic News XML -> urgent live bus/corridor incidents
+     *  - TD Traffic Notices RSS (tc/en) -> latest bus-related traffic notices (drawer 2nd tab)
+     */
+    function cleanRssText(s) {
+      return String(s || '')
+        .replace(/[\u200b\u200c\u200d\ufeff]/g, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+    }
+
+    function normalizeOfficialUrl(u) {
+      const s = String(u || '').trim();
+      if (!/^https?:\/\//i.test(s)) return '';
+      return s.replace(/^http:\/\/(www\.(?:td|info)\.gov\.hk)/i, 'https://$1');
+    }
+
+    function parseRssItemsXml(xmlText) {
+      if (!xmlText || typeof DOMParser === 'undefined') return [];
+      try {
+        const doc = new DOMParser().parseFromString(xmlText, 'text/xml');
+        const nodes = Array.from(doc.getElementsByTagName('item'));
+        return nodes.map(node => {
+          const getTag = (tag) => {
+            const el = node.getElementsByTagName(tag)[0];
+            return el && el.textContent ? cleanRssText(el.textContent) : '';
+          };
+          const title = getTag('title');
+          const link = normalizeOfficialUrl(getTag('link'));
+          const pubDateStr = getTag('pubDate');
+          const parsedMs = pubDateStr ? Date.parse(pubDateStr) : NaN;
+          const pubMs = Number.isFinite(parsedMs) ? parsedMs : 0;
+          const desc = getTag('description');
+          return { title, link, pubDateStr, pubMs, desc };
+        }).filter(it => it.title);
+      } catch {
+        return [];
+      }
+    }
+
+    async function fetchRssFeedWithTimeout(url, timeoutMs = 8000) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        const res = await fetch(url, { signal: controller.signal, cache: 'no-store' });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const text = await res.text();
+        return parseRssItemsXml(text);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    function formatGlobalAnnDate(ms, fallbackStr = '') {
+      if (ms && Number.isFinite(ms)) {
+        try {
+          const parts = new Intl.DateTimeFormat('en-GB', {
+            timeZone: 'Asia/Hong_Kong', year: 'numeric', month: '2-digit', day: '2-digit'
+          }).formatToParts(new Date(ms));
+          const p = {};
+          parts.forEach(x => { p[x.type] = x.value; });
+          if (p.year && p.month && p.day) return `${p.year}-${p.month}-${p.day}`;
+        } catch {}
+      }
+      return String(fallbackStr || '').trim();
+    }
+
+    function classifyGlobalPressItem(titleTc, titleEn) {
+      const txt = `${titleTc || ''} ${titleEn || ''}`;
+      if (!txt.trim()) return null;
+      // Exclude non-bus administrative / licensing / carpark / auction press releases
+      const excludeRe = /自訂車輛登記號碼|車牌號碼拍賣|網上拍賣|車輛登記號碼|自動泊車|泊車系統|停車場|驗車|駕駛執照|考牌|AI效能|私家車|電動車牌費|的士車隊|personalised vehicle registration|auction.*vehicle registration|automated parking|driving licence|private car|vehicle examination|ai effectiveness/i;
+      if (excludeRe.test(txt)) return null;
+
+      // Keep territory-wide bus, fare, major special traffic & weather arrangements
+      const includeRe = /專營巴士|巴士|票價|加價|特別交通及運輸安排|特別交通安排|特別通關|公共運輸|公共交通|節慶安排|跨部門.*假期|颱風|熱帶氣旋|八號|十號|黑雨|暴雨|極端天氣|franchised bus|\bbus(?:es)?\b|\bfare(?:s)?\b|special traffic and transport|special traffic arrangement|public transport|cross-boundary|festival arrangement|typhoon|tropical cyclone|rainstorm|extreme weather/i;
+      if (!includeRe.test(txt)) return null;
+
+      if (/調整票價|巴士.*加價|加價|新收費|票價|fares?\s+of\s+routes|adjust.*fare|fare\s+adjust/i.test(txt)) {
+        return { cat: 'fare', priority: 1 };
+      }
+      if (/颱風|熱帶氣旋|八號|十號|暴雨|黑雨|極端天氣|typhoon|tropical cyclone|rainstorm|extreme weather/i.test(txt)) {
+        return { cat: 'weather', priority: 1 };
+      }
+      if (/特別交通|特別通關|節慶|百萬行|馬拉松|煙花|除夕|聖誕|農曆新年|special traffic|festival|walk for millions|marathon|fireworks|new year/i.test(txt)) {
+        return { cat: 'event', priority: 2 };
+      }
+      return { cat: 'general', priority: 3 };
+    }
+
+    function isBusRelatedTdTrafficNotice(titleTc, titleEn) {
+      const txt = `${titleTc || ''} ${titleEn || ''}`;
+      if (!txt.trim()) return false;
+      const excludeRe = /泊車位|夜間貨車|車速限制|限制區|專線小巴(?!.*巴士)|公共小巴|的士站|單車|貨車|parking space|speed limit|restricted zone|green minibus(?!.*bus)|public light bus|taxi stand|cycling/i;
+      if (excludeRe.test(txt)) return false;
+      const includeRe = /巴士|九巴|城巴|龍運|嶼巴|票價|特別交通及運輸安排|臨時交通及運輸安排|公共運輸|\bbus\b|\bkmb\b|\bcitybus\b|\blwb\b|\bnlb\b|\bfare\b|special traffic and transport|temporary traffic and transport|public transport/i;
+      return includeRe.test(txt);
+    }
+
+    function pairBilingualPressItems(tcList, enList) {
+      const usedEn = new Set();
+      const paired = [];
+      for (let i = 0; i < tcList.length; i++) {
+        const tc = tcList[i];
+        let en = null;
+        if (tc.pubDateStr) {
+          const matchIdx = enList.findIndex((e, idx) => !usedEn.has(idx) && e.pubDateStr === tc.pubDateStr);
+          if (matchIdx >= 0) {
+            usedEn.add(matchIdx);
+            en = enList[matchIdx];
+          }
+        }
+        if (!en && tcList.length === enList.length && !usedEn.has(i)) {
+          usedEn.add(i);
+          en = enList[i];
+        }
+        const cls = classifyGlobalPressItem(tc.title, en ? en.title : '');
+        if (!cls) continue;
+        const mCode = (tc.link || '').match(/(P\d{10,})/i);
+        const id = mCode ? `press-${mCode[1]}` : `press-${tc.pubMs || i}-${tc.title.slice(0, 12)}`;
+        paired.push({
+          id,
+          source: 'TD_PRESS',
+          cat: cls.cat,
+          priority: cls.priority,
+          titleTc: tc.title,
+          titleEn: (en && en.title) || tc.title,
+          descTc: tc.desc || '',
+          descEn: (en && en.desc) || '',
+          urlTc: tc.link,
+          urlEn: (en && en.link) || tc.link,
+          pubMs: tc.pubMs || (en && en.pubMs) || 0,
+          date: formatGlobalAnnDate(tc.pubMs || (en && en.pubMs) || 0)
+        });
+      }
+      // Fallback if TC feed failed but EN succeeded
+      if (tcList.length === 0 && enList.length > 0) {
+        for (let i = 0; i < enList.length; i++) {
+          const en = enList[i];
+          const cls = classifyGlobalPressItem('', en.title);
+          if (!cls) continue;
+          const mCode = (en.link || '').match(/(P\d{10,})/i);
+          paired.push({
+            id: mCode ? `press-${mCode[1]}` : `press-en-${en.pubMs || i}`,
+            source: 'TD_PRESS',
+            cat: cls.cat,
+            priority: cls.priority,
+            titleTc: en.title,
+            titleEn: en.title,
+            descTc: en.desc || '',
+            descEn: en.desc || '',
+            urlTc: en.link,
+            urlEn: en.link,
+            pubMs: en.pubMs || 0,
+            date: formatGlobalAnnDate(en.pubMs || 0)
+          });
+        }
+      }
+      return paired;
+    }
+
+    function pairBilingualTrafficNotices(tcList, enList) {
+      const enById = new Map();
+      for (const e of enList) {
+        const m = (e.link || '').match(/index_id_(\d+)/i);
+        if (m) enById.set(m[1], e);
+      }
+      const out = [];
+      const seen = new Set();
+      const baseList = tcList.length > 0 ? tcList : enList;
+      for (let i = 0; i < baseList.length; i++) {
+        const tc = tcList.length > 0 ? baseList[i] : null;
+        const m = ((tc ? tc.link : baseList[i].link) || '').match(/index_id_(\d+)/i);
+        const nid = m ? m[1] : `idx-${i}`;
+        if (seen.has(nid)) continue;
+        seen.add(nid);
+        const en = tc ? (enById.get(nid) || null) : baseList[i];
+        const titleTc = tc ? tc.title : (en ? en.title : '');
+        const titleEn = (en && en.title) || titleTc;
+        if (!isBusRelatedTdTrafficNotice(titleTc, titleEn)) continue;
+        const pubMs = (tc && tc.pubMs) || (en && en.pubMs) || 0;
+        out.push({
+          id: `tdn-${nid}`,
+          source: 'TD_NOTICE',
+          cat: 'td_notice',
+          priority: 4,
+          titleTc,
+          titleEn,
+          descTc: (tc && tc.desc) || '',
+          descEn: (en && en.desc) || '',
+          urlTc: (tc && tc.link) || (en && en.link) || '',
+          urlEn: (en && en.link) || (tc && tc.link) || '',
+          pubMs,
+          date: formatGlobalAnnDate(pubMs)
+        });
+      }
+      out.sort((a, b) => (b.pubMs || 0) - (a.pubMs || 0));
+      return out;
+    }
+
+    function extractGlobalTdStnItems(stnItems) {
+      if (!Array.isArray(stnItems) || stnItems.length === 0) return [];
+      const excludeRe = /停車場已滿|泊車位已滿|car\s*park.*full/i;
+      // Only elevate live Special Traffic News to the territory-wide bus banner when it explicitly impacts buses,
+      // severe weather, or major cross-district tunnels / bridges / expressways (not minor single-street lane works)
+      const busOrMajorRe = /巴士|專營巴士|九巴|城巴|龍運|嶼巴|颱風|熱帶氣旋|八號|十號|暴雨|黑雨|極端天氣|特別交通及運輸安排|\bbus(?:es)?\b|\bkmb\b|\bcitybus\b|\blwb\b|typhoon|tropical cyclone|rainstorm|extreme weather/i;
+      const majorCorridorClosedRe = /(?:海底隧道|紅磡海底隧道|東區海底隧道|西區海底隧道|獅子山隧道|大老山隧道|香港仔隧道|大欖隧道|將軍澳隧道|將藍隧道|屯門公路|青嶼幹線|汀九橋|青馬大橋|港珠澳大橋|cross[- ]harbour tunnel|eastern harbour|western harbour|lion rock tunnel|tate's cairn|aberdeen tunnel|tai lam tunnel|tuen mun road|lantau link|tsing ma bridge)[^。\n]{0,40}(?:全線封閉|封閉|暫停|all lanes.*closed|closed to all traffic)/i;
+      const out = [];
+      for (const it of stnItems) {
+        const combined = `${it.chinText || ''}\n${it.engText || ''}`;
+        if (excludeRe.test(combined)) continue;
+        if (!busOrMajorRe.test(combined) && !majorCorridorClosedRe.test(combined)) continue;
+        const firstTc = (it.chinText || '').split(/\n|。/)[0].trim();
+        const firstEn = (it.engText || '').split(/\n|\./)[0].trim();
+        out.push({
+          id: `stn-${it.msgId || firstTc.slice(0, 18)}`,
+          source: 'TD_STN',
+          cat: 'urgent',
+          priority: 0,
+          titleTc: firstTc || t('ga_cat_urgent'),
+          titleEn: firstEn || t('ga_cat_urgent'),
+          descTc: it.chinText || '',
+          descEn: it.engText || '',
+          urlTc: HK_CONFIG.tdStnWebTcUrl,
+          urlEn: HK_CONFIG.tdStnWebEnUrl,
+          pubMs: Date.now(),
+          date: it.refDate || ''
+        });
+      }
+      return out;
+    }
+
+    async function fetchGlobalAnnouncements(force = false) {
+      const ga = state.globalAnn;
+      if (ga.loading) return ga;
+      if (!force && ga.fetchedAt && (Date.now() - ga.fetchedAt) < HK_CONFIG.globalAnnCacheMs) {
+        return ga;
+      }
+      ga.loading = true;
+      if (state.globalAnnModal.open) renderGlobalAnnModal();
+
+      const results = await Promise.allSettled([
+        fetchRssFeedWithTimeout(HK_CONFIG.tdPressTcUrl, 8000),
+        fetchRssFeedWithTimeout(HK_CONFIG.tdPressEnUrl, 8000),
+        fetchRssFeedWithTimeout(HK_CONFIG.tdNoticesTcUrl, 8000),
+        fetchRssFeedWithTimeout(HK_CONFIG.tdNoticesEnUrl, 8000),
+        fetchTdSpecialTrafficNews(force)
+      ]);
+
+      const pressTc = results[0].status === 'fulfilled' ? results[0].value : [];
+      const pressEn = results[1].status === 'fulfilled' ? results[1].value : [];
+      const noticesTc = results[2].status === 'fulfilled' ? results[2].value : [];
+      const noticesEn = results[3].status === 'fulfilled' ? results[3].value : [];
+      const stnItems = results[4].status === 'fulfilled' ? results[4].value : [];
+
+      const anyOk = results[0].status === 'fulfilled' || results[1].status === 'fulfilled' ||
+                    results[2].status === 'fulfilled' || results[3].status === 'fulfilled' ||
+                    results[4].status === 'fulfilled';
+
+      if (anyOk) {
+        const urgentItems = extractGlobalTdStnItems(stnItems);
+        const pressItems = pairBilingualPressItems(pressTc, pressEn);
+        const merged = [...urgentItems, ...pressItems];
+        // Sort: urgent first -> fare/weather priority (when recent <= 10d) -> newest pubDate
+        const tenDaysAgo = Date.now() - (HK_CONFIG.globalAnnBannerMaxAgeDays * 86400000);
+        merged.sort((a, b) => {
+          const effA = (a.priority <= 1 && (a.cat === 'urgent' || a.pubMs >= tenDaysAgo)) ? a.priority : 2;
+          const effB = (b.priority <= 1 && (b.cat === 'urgent' || b.pubMs >= tenDaysAgo)) ? b.priority : 2;
+          if (effA !== effB) return effA - effB;
+          return (b.pubMs || 0) - (a.pubMs || 0);
+        });
+
+        ga.items = merged.slice(0, 15);
+        ga.trafficNotices = pairBilingualTrafficNotices(noticesTc, noticesEn);
+        ga.fetchedAt = Date.now();
+        ga.error = false;
+      } else {
+        ga.error = ga.items.length === 0 && ga.trafficNotices.length === 0;
+      }
+
+      ga.loading = false;
+      updateGlobalAnnBannerInDom();
+      if (state.globalAnnModal.open) renderGlobalAnnModal();
+      if (state.activeTab === 'settings' && !state.activeRouteId) renderPanel({ preserveScroll: true });
+      return ga;
+    }
+
+    function getBannerCandidateAnnouncements() {
+      const ga = state.globalAnn;
+      if (!ga || !Array.isArray(ga.items) || ga.items.length === 0) return [];
+      const cutoffMs = Date.now() - (HK_CONFIG.globalAnnBannerMaxAgeDays * 86400000);
+      return ga.items
+        .filter(it => it.cat === 'urgent' || !it.pubMs || it.pubMs >= cutoffMs)
+        .slice(0, HK_CONFIG.globalAnnBannerMaxItems);
+    }
+
+    function getVisibleBannerAnnouncements() {
+      const dismissed = new Set((state.globalAnn && state.globalAnn.dismissedIds) || []);
+      return getBannerCandidateAnnouncements().filter(it => !dismissed.has(it.id));
+    }
+
+    function getHiddenBannerAnnCount() {
+      const dismissed = new Set((state.globalAnn && state.globalAnn.dismissedIds) || []);
+      return getBannerCandidateAnnouncements().filter(it => dismissed.has(it.id)).length;
+    }
+
+    function getGlobalAnnActionLinks(item) {
+      if (!item) return [];
+      const links = [];
+      if (item.cat === 'fare') {
+        links.push({ label: t('ga_link_kmb_fare'), url: HK_CONFIG.kmbFareLookupUrl, tone: 'kmb', icon: '🚌' });
+        links.push({ label: t('ga_link_ctb_fare'), url: HK_CONFIG.ctbFareLookupUrl, tone: 'ctb', icon: '🚌' });
+      }
+      const primaryUrl = normalizeOfficialUrl(isZh() ? (item.urlTc || item.urlEn) : (item.urlEn || item.urlTc));
+      if (primaryUrl) {
+        const label = item.source === 'TD_STN'
+          ? t('ga_link_td_stn')
+          : (item.source === 'TD_NOTICE' ? t('ga_link_td_notice') : t('ga_link_gov_press'));
+        const icon = item.source === 'TD_STN' ? '🚦' : (item.source === 'TD_NOTICE' ? '📄' : '🏛️');
+        links.push({ label, url: primaryUrl, tone: 'official', icon });
+      }
+      return links;
+    }
+
+    function renderGlobalAnnCatIconHtml(cat) {
+      if (cat === 'urgent' || cat === 'weather') {
+        return `<span class="shrink-0 w-7 h-7 rounded-full bg-rose-500/15 text-rose-600 dark:text-rose-400 flex items-center justify-center text-sm font-black" aria-hidden="true">⚠</span>`;
+      }
+      if (cat === 'fare') {
+        return `<span class="shrink-0 w-7 h-7 rounded-full bg-amber-500/18 text-amber-700 dark:text-amber-300 flex items-center justify-center text-xs font-black" aria-hidden="true">$</span>`;
+      }
+      return `
+        <span class="shrink-0 w-7 h-7 rounded-full bg-sky-500/15 text-sky-600 dark:text-sky-400 flex items-center justify-center" aria-hidden="true">
+          <svg class="w-4 h-4" fill="currentColor" viewBox="0 0 20 20">
+            <path fill-rule="evenodd" d="M18 10a8 8 0 11-16 0 8 8 0 0116 0zm-7-4a1 1 0 11-2 0 1 1 0 012 0zM9 9a.75.75 0 000 1.5h.253a.25.25 0 01.244.304l-.459 2.066A1.75 1.75 0 0010.747 15H11a.75.75 0 000-1.5h-.253a.25.25 0 01-.244-.304l.459-2.066A1.75 1.75 0 009.253 9H9z" clip-rule="evenodd"/>
+          </svg>
+        </span>`;
+    }
+
+    function renderGlobalAnnBannerHtml() {
+      const visible = getVisibleBannerAnnouncements();
+      if (visible.length === 0) return '';
+      const ga = state.globalAnn;
+      if (ga.activeIdx >= visible.length || ga.activeIdx < 0) ga.activeIdx = 0;
+      const item = visible[ga.activeIdx];
+      const title = locText(item.titleTc, item.titleEn);
+      const catLabel = t('ga_cat_' + (item.cat || 'general'));
+      const isUrgent = item.cat === 'urgent' || item.cat === 'weather';
+      const isFare = item.cat === 'fare';
+
+      const cardBorder = isUrgent
+        ? 'border-rose-500/45'
+        : (isFare ? 'border-amber-500/45' : 'border-sky-500/35');
+      const barFillCls = isUrgent
+        ? 'bg-rose-500'
+        : (isFare ? 'bg-amber-500' : 'bg-sky-500');
+      const catPillCls = isUrgent
+        ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
+        : (isFare
+          ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+          : 'bg-sky-500/15 text-sky-700 dark:text-sky-300');
+
+      const progressBars = visible.map((v, idx) => {
+        const innerCls = idx < ga.activeIdx
+          ? `w-full ${barFillCls}`
+          : (idx === ga.activeIdx
+            ? (visible.length > 1 ? `ga-progress-active ${barFillCls}` : `w-full ${barFillCls}`)
+            : 'w-0');
+        return `
+          <button type="button" onclick="jumpGlobalAnnBanner(${idx}, event)" aria-label="${idx + 1}/${visible.length}"
+                  class="flex-1 h-[3px] rounded-full bg-slate-400/25 dark:bg-slate-600/50 overflow-hidden cursor-pointer p-0 border-0">
+            <span class="block h-full rounded-full ${innerCls}"></span>
+          </button>`;
+      }).join('');
+
+      const subHint = isFare ? t('ga_banner_fare_hint') : t('ga_banner_tap_hint');
+
+      return `
+        <div class="px-4 pt-2.5 pb-0.5 max-w-2xl mx-auto w-full" data-ga-banner>
+          <div onclick="openGlobalAnnModal('${escapeHtml(item.id)}', 'global')"
+               ontouchstart="onGlobalAnnTouchStart(event)"
+               ontouchend="onGlobalAnnTouchEnd(event)"
+               role="button" tabindex="0"
+               class="theme-card ${cardBorder} border rounded-2xl shadow-sm overflow-hidden cursor-pointer active:scale-[0.99] transition">
+            <div class="flex items-center gap-1.5 px-3 pt-2 pb-1">
+              ${progressBars}
+            </div>
+            <div class="px-3 pt-1 pb-2.5 flex items-center gap-2.5">
+              ${renderGlobalAnnCatIconHtml(item.cat)}
+              <div class="min-w-0 flex-1">
+                <div class="text-xs font-extrabold text-slate-900 dark:text-white leading-snug ga-clamp-2">
+                  ${escapeHtml(title)}
+                </div>
+                <div class="flex items-center gap-1.5 mt-1 text-[10px] text-slate-500 dark:text-slate-400 min-w-0">
+                  <span class="shrink-0 px-1.5 py-0.5 rounded-md font-extrabold leading-tight ${catPillCls}">${escapeHtml(catLabel)}</span>
+                  ${item.date ? `<span class="shrink-0 tabular-nums font-semibold">${escapeHtml(item.date)}</span>` : ''}
+                  <span class="truncate opacity-80">· ${escapeHtml(subHint)}</span>
+                  ${visible.length > 1 ? `<span class="ml-auto shrink-0 font-bold tabular-nums opacity-75">${ga.activeIdx + 1}/${visible.length}</span>` : ''}
+                </div>
+              </div>
+              <button type="button" onclick="dismissCurrentGlobalAnn(event)" aria-label="Close"
+                      class="shrink-0 w-7 h-7 rounded-full theme-muted border flex items-center justify-center text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-white text-xs font-bold active:scale-90 transition">
+                ✕
+              </button>
+            </div>
+          </div>
+        </div>`;
+    }
+
+    function stopGlobalAnnTimer() {
+      if (state.globalAnnTimer) {
+        clearInterval(state.globalAnnTimer);
+        state.globalAnnTimer = null;
+      }
+    }
+
+    function syncGlobalAnnTimer() {
+      stopGlobalAnnTimer();
+      const visible = getVisibleBannerAnnouncements();
+      const onNearby = !state.activeRouteId && state.activeTab === 'nearby';
+      if (!onNearby || visible.length <= 1 || state.globalAnnModal.open || document.hidden) return;
+      state.globalAnnTimer = setInterval(() => {
+        if (document.hidden || state.globalAnnModal.open || state.activeRouteId || state.activeTab !== 'nearby') {
+          stopGlobalAnnTimer();
+          return;
+        }
+        const curVisible = getVisibleBannerAnnouncements();
+        if (curVisible.length <= 1) {
+          stopGlobalAnnTimer();
+          return;
+        }
+        state.globalAnn.activeIdx = (state.globalAnn.activeIdx + 1) % curVisible.length;
+        const slot = document.getElementById('global-ann-banner-slot');
+        if (slot) slot.innerHTML = renderGlobalAnnBannerHtml();
+      }, HK_CONFIG.globalAnnRotateMs);
+    }
+
+    function updateGlobalAnnBannerInDom() {
+      const slot = document.getElementById('global-ann-banner-slot');
+      if (slot) slot.innerHTML = renderGlobalAnnBannerHtml();
+      syncGlobalAnnTimer();
+    }
+
+    let gaTouchStartX = 0;
+    let gaTouchStartY = 0;
+    function onGlobalAnnTouchStart(e) {
+      if (!e.touches || e.touches.length !== 1) return;
+      gaTouchStartX = e.touches[0].clientX;
+      gaTouchStartY = e.touches[0].clientY;
+    }
+    function onGlobalAnnTouchEnd(e) {
+      if (!e.changedTouches || e.changedTouches.length !== 1) return;
+      const dx = e.changedTouches[0].clientX - gaTouchStartX;
+      const dy = e.changedTouches[0].clientY - gaTouchStartY;
+      if (Math.abs(dx) > 36 && Math.abs(dx) > Math.abs(dy) * 1.3) {
+        stepGlobalAnnBanner(dx < 0 ? 1 : -1, e);
+      }
+    }
+
+    function stepGlobalAnnBanner(delta, event) {
+      if (event) event.stopPropagation();
+      const visible = getVisibleBannerAnnouncements();
+      if (visible.length <= 1) return;
+      state.globalAnn.activeIdx = (state.globalAnn.activeIdx + delta + visible.length) % visible.length;
+      updateGlobalAnnBannerInDom();
+    }
+
+    function jumpGlobalAnnBanner(idx, event) {
+      if (event) event.stopPropagation();
+      const visible = getVisibleBannerAnnouncements();
+      if (idx < 0 || idx >= visible.length) return;
+      state.globalAnn.activeIdx = idx;
+      updateGlobalAnnBannerInDom();
+    }
+
+    function dismissCurrentGlobalAnn(event) {
+      if (event) event.stopPropagation();
+      const visible = getVisibleBannerAnnouncements();
+      if (visible.length === 0) return;
+      const cur = visible[state.globalAnn.activeIdx] || visible[0];
+      if (cur && cur.id && !state.globalAnn.dismissedIds.includes(cur.id)) {
+        state.globalAnn.dismissedIds.push(cur.id);
+        saveDismissedGlobalAnn();
+      }
+      const nextVisible = getVisibleBannerAnnouncements();
+      if (state.globalAnn.activeIdx >= nextVisible.length) state.globalAnn.activeIdx = 0;
+      updateGlobalAnnBannerInDom();
+      showToast(t('ga_dismissed_toast'));
+    }
+
+    function restoreDismissedGlobalAnn() {
+      state.globalAnn.dismissedIds = [];
+      state.globalAnn.activeIdx = 0;
+      saveDismissedGlobalAnn();
+      updateGlobalAnnBannerInDom();
+      if (state.globalAnnModal.open) renderGlobalAnnModal();
+      if (state.activeTab === 'settings' && !state.activeRouteId) renderPanel({ preserveScroll: true });
+      showToast(t('ga_restored_toast'));
+    }
+
+    function openGlobalAnnModal(focusId = null, tab = 'global') {
+      state.globalAnnModal = { open: true, tab: tab || 'global', focusId: focusId || null };
+      const m = document.getElementById('global-ann-modal');
+      if (m) m.classList.remove('hidden');
+      stopGlobalAnnTimer();
+      if (!state.globalAnn.fetchedAt || state.globalAnn.error) {
+        fetchGlobalAnnouncements(true);
+      }
+      renderGlobalAnnModal();
+    }
+
+    function closeGlobalAnnModal() {
+      state.globalAnnModal.open = false;
+      const m = document.getElementById('global-ann-modal');
+      if (m) m.classList.add('hidden');
+      syncGlobalAnnTimer();
+    }
+
+    function setGlobalAnnModalTab(tab) {
+      state.globalAnnModal.tab = tab;
+      state.globalAnnModal.focusId = null;
+      renderGlobalAnnModal();
+    }
+
+    function refreshGlobalAnnouncementsModal() {
+      fetchGlobalAnnouncements(true);
+    }
+
+    function renderGlobalAnnActionBtnHtml(link) {
+      const toneCls = link.tone === 'kmb'
+        ? 'bg-red-500/12 border-red-500/35 text-red-700 dark:text-red-300'
+        : (link.tone === 'ctb'
+          ? 'bg-amber-400/20 border-amber-500/40 text-amber-800 dark:text-amber-300'
+          : 'accent-soft-bg accent-border accent-text');
+      return `
+        <a href="${escapeHtml(link.url)}" target="_blank" rel="noopener noreferrer"
+           class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border text-[11px] font-extrabold active:scale-95 transition ${toneCls}">
+          <span aria-hidden="true">${link.icon}</span>
+          <span>${escapeHtml(link.label)}</span>
+          <span aria-hidden="true">↗</span>
+        </a>`;
+    }
+
+    function renderGlobalAnnModal() {
+      const sheet = document.getElementById('global-ann-sheet');
+      if (!sheet || !state.globalAnnModal.open) return;
+      const ga = state.globalAnn;
+      const tab = state.globalAnnModal.tab || 'global';
+      const focusId = state.globalAnnModal.focusId;
+      const hiddenCount = getHiddenBannerAnnCount();
+
+      const rawList = tab === 'td_notices' ? (ga.trafficNotices || []) : (ga.items || []);
+      // Put tapped announcement right at the top when opened from the banner
+      const list = (focusId && tab === 'global')
+        ? [
+            ...rawList.filter(it => it.id === focusId),
+            ...rawList.filter(it => it.id !== focusId)
+          ]
+        : rawList;
+
+      let bodyHtml = '';
+      if (ga.loading && list.length === 0) {
+        bodyHtml = `
+          <div class="flex flex-col items-center justify-center py-12 px-6 text-center">
+            <div class="w-7 h-7 rounded-full border-2 border-t-transparent animate-spin accent-border-strong mb-3"></div>
+            <div class="text-xs font-semibold text-slate-500 dark:text-slate-400">${escapeHtml(t('ga_loading'))}</div>
+          </div>`;
+      } else if (ga.error && list.length === 0) {
+        bodyHtml = `
+          <div class="py-10 px-6 text-center space-y-3">
+            <div class="text-2xl">⚠️</div>
+            <div class="text-sm font-bold text-slate-700 dark:text-slate-200">${escapeHtml(t('ga_error_title'))}</div>
+            <button type="button" onclick="refreshGlobalAnnouncementsModal()" class="accent-bg px-4 py-2 rounded-xl text-xs font-bold active:scale-95 transition">${escapeHtml(t('notices_retry'))}</button>
+          </div>`;
+      } else if (list.length === 0) {
+        bodyHtml = `
+          <div class="py-12 px-4 text-center space-y-2">
+            <div class="w-12 h-12 mx-auto rounded-full bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 flex items-center justify-center text-2xl font-bold">✓</div>
+            <div class="text-sm font-extrabold text-slate-800 dark:text-slate-100">${escapeHtml(t(tab === 'td_notices' ? 'ga_empty_td_notices' : 'ga_empty_global'))}</div>
+            <p class="text-xs text-slate-500 dark:text-slate-400 leading-relaxed max-w-xs mx-auto">${escapeHtml(t(tab === 'td_notices' ? 'ga_empty_td_notices_desc' : 'ga_empty_global_desc'))}</p>
+          </div>`;
+      } else {
+        bodyHtml = `
+          <div class="space-y-2.5 py-0.5">
+            ${list.map(it => {
+              const title = locText(it.titleTc, it.titleEn);
+              const desc = locText(it.descTc, it.descEn);
+              const catLabel = t('ga_cat_' + (it.cat || 'general'));
+              const isFocused = !!(focusId && it.id === focusId);
+              const isUrgent = it.cat === 'urgent' || it.cat === 'weather';
+              const isFare = it.cat === 'fare';
+              const borderCls = isFocused
+                ? 'accent-border-strong ring-2 ring-[var(--accent-ring)]'
+                : (isUrgent ? 'border-rose-500/45' : (isFare ? 'border-amber-500/45' : 'theme-border'));
+              const catCls = isUrgent
+                ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                : (isFare
+                  ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                  : 'bg-sky-500/15 text-sky-700 dark:text-sky-300');
+              const actions = getGlobalAnnActionLinks(it);
+              return `
+                <article class="theme-card rounded-2xl border p-3.5 space-y-2 ${borderCls}">
+                  <div class="flex items-center justify-between gap-2">
+                    <span class="px-2 py-0.5 rounded-md text-[10px] font-extrabold ${catCls}">${escapeHtml(catLabel)}</span>
+                    ${it.date ? `<span class="text-[11px] font-semibold text-slate-500 dark:text-slate-400 tabular-nums">${escapeHtml(it.date)}</span>` : ''}
+                  </div>
+                  <h3 class="text-sm font-extrabold text-slate-900 dark:text-white leading-snug break-words">${escapeHtml(title)}</h3>
+                  ${desc ? `<p class="text-xs text-slate-700 dark:text-slate-300 leading-relaxed whitespace-pre-line break-words">${escapeHtml(desc)}</p>` : ''}
+                  ${actions.length > 0 ? `<div class="pt-1 flex flex-wrap items-center gap-1.5">${actions.map(renderGlobalAnnActionBtnHtml).join('')}</div>` : ''}
+                </article>`;
+            }).join('')}
+          </div>`;
+      }
+
+      const tabBtn = (id, label, count) => {
+        const active = tab === id;
+        return `
+          <button type="button" onclick="setGlobalAnnModalTab('${id}')"
+                  class="flex-1 py-2 px-2.5 rounded-xl text-xs font-extrabold transition flex items-center justify-center gap-1.5 ${active ? 'accent-bg shadow-sm' : 'text-slate-600 dark:text-slate-300'}">
+            <span class="truncate">${escapeHtml(label)}</span>
+            <span class="px-1.5 py-0 rounded-full text-[10px] tabular-nums ${active ? 'bg-white/20 text-white' : 'theme-card text-slate-500 dark:text-slate-400'}">${count}</span>
+          </button>`;
+      };
+
+      sheet.innerHTML = `
+        <div class="w-full pt-2.5 pb-1 flex justify-center shrink-0"><div class="w-10 h-1 rounded-full bg-slate-400/50 dark:bg-slate-500/60"></div></div>
+        <div class="px-4 pt-1 pb-3 border-b theme-border shrink-0 space-y-2.5">
+          <div class="flex items-start justify-between gap-2.5">
+            <div class="min-w-0">
+              <h2 class="text-sm font-extrabold text-slate-900 dark:text-white truncate">${escapeHtml(t('ga_modal_title'))}</h2>
+              <div class="text-[11px] text-slate-500 dark:text-slate-400 truncate mt-0.5">${escapeHtml(t('ga_modal_sub'))}</div>
+            </div>
+            <div class="flex items-center gap-1.5 shrink-0">
+              <button type="button" onclick="refreshGlobalAnnouncementsModal()"
+                      class="theme-muted-btn w-8 h-8 rounded-full border accent-text flex items-center justify-center text-sm font-bold active:scale-90 transition ${ga.loading ? 'animate-spin' : ''}"
+                      aria-label="${escapeHtml(t('notices_refresh'))}">↻</button>
+              <button type="button" onclick="closeGlobalAnnModal()"
+                      class="theme-muted-btn w-8 h-8 rounded-full border text-slate-600 dark:text-slate-300 flex items-center justify-center text-sm font-bold active:scale-90 transition"
+                      aria-label="Close">✕</button>
+            </div>
+          </div>
+          <div class="theme-muted p-1 rounded-2xl border flex items-center gap-1">
+            ${tabBtn('global', t('ga_tab_global'), (ga.items || []).length)}
+            ${tabBtn('td_notices', t('ga_tab_td_notices'), (ga.trafficNotices || []).length)}
+          </div>
+        </div>
+        ${hiddenCount > 0 ? `
+          <div class="theme-muted px-4 py-1.5 border-b theme-border flex items-center justify-between gap-2 text-[11px] shrink-0">
+            <span class="text-slate-600 dark:text-slate-300 font-semibold">${escapeHtml(t('ga_hidden_bar').replace('{n}', String(hiddenCount)))}</span>
+            <button type="button" onclick="restoreDismissedGlobalAnn()" class="accent-text font-extrabold hover:underline shrink-0">${escapeHtml(t('ga_restore_btn'))}</button>
+          </div>` : ''}
+        <div data-scroll-area class="flex-1 overflow-y-auto px-4 py-3">${bodyHtml}</div>
+        <div class="theme-muted px-4 py-2.5 border-t theme-border text-[10px] text-slate-500 dark:text-slate-400 shrink-0" style="padding-bottom: max(var(--sab), 10px);">
+          ${escapeHtml(t('ga_footer_source'))}
+        </div>`;
+    }
+
+    /**
      * 14. NAVIGATION, PWA INSTALL GUIDE, GPS & USER ACTIONS
      */
     let toastTimer = null;
@@ -4767,6 +5547,7 @@
       if (state.timetableModal.open) renderTimetableModal();
       if (state.stopBoardModal.open) renderStopBoardModal();
       if (state.noticesModal.open) renderRouteNoticesModal();
+      if (state.globalAnnModal.open) renderGlobalAnnModal();
       if (state.activeRouteId) {
         const route = getRouteById(state.activeRouteId);
         if (route) updateMapStatusPill(route.directions[state.directionIdx]);
@@ -4892,11 +5673,13 @@
     function renderNearbyTabHtml() {
       const radiusM = Number(state.prefs.nearbyRadiusM) || 500;
       const isGps = !!state.userLocation;
+      const globalAnnSlotHtml = `<div id="global-ann-banner-slot">${renderGlobalAnnBannerHtml()}</div>`;
 
       // Strict GPS-only mode (no default location fallback!)
       if (state.initialGpsPending) {
         return `
           <div data-scroll-area class="flex-1 overflow-y-auto">
+            ${globalAnnSlotHtml}
             <div class="px-4 pt-3 pb-2.5 max-w-2xl mx-auto w-full">
               <h1 class="text-lg font-extrabold tracking-tight text-slate-900 dark:text-white">${escapeHtml(t('nearby_title'))}</h1>
               <p class="text-xs text-slate-500 dark:text-slate-400 mt-0.5">${escapeHtml(t('nearby_locating_gps'))}</p>
@@ -4911,6 +5694,7 @@
       if (!isGps) {
         return `
           <div data-scroll-area class="flex-1 overflow-y-auto">
+            ${globalAnnSlotHtml}
             <div class="px-4 pt-3 pb-2 max-w-2xl mx-auto w-full">
               <h1 class="text-lg font-extrabold tracking-tight text-slate-900 dark:text-white">${escapeHtml(t('nearby_title'))}</h1>
             </div>
@@ -5014,6 +5798,7 @@
 
       return `
         <div data-scroll-area class="flex-1 overflow-y-auto">
+          ${globalAnnSlotHtml}
           <div class="px-4 pt-3 pb-2.5 space-y-2.5 max-w-2xl mx-auto w-full">
             <div class="flex items-center justify-between gap-2">
               <div class="min-w-0">
@@ -5407,6 +6192,27 @@
                       class="relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition ${state.prefs.osmDarkFilter ? 'accent-bg' : 'theme-muted border'}">
                 <span class="inline-block h-4 w-4 transform rounded-full bg-white shadow transition ${state.prefs.osmDarkFilter ? 'translate-x-6' : 'translate-x-1'}"></span>
               </button>
+            </div>
+          </div>
+
+          <!-- Territory-Wide Bus & TD Announcements -->
+          <div class="theme-card p-4 rounded-2xl border flex items-center justify-between gap-3">
+            <div class="min-w-0">
+              <div class="text-xs font-extrabold text-slate-700 dark:text-slate-200">${escapeHtml(t('ga_settings_title'))}</div>
+              <div class="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 leading-snug">
+                ${escapeHtml(
+                  t('ga_settings_sub_count')
+                    .replace('{n}', String((state.globalAnn.items || []).length))
+                    .replace('{m}', String((state.globalAnn.trafficNotices || []).length))
+                )}${getHiddenBannerAnnCount() > 0 ? escapeHtml(t('ga_settings_sub_hidden').replace('{h}', String(getHiddenBannerAnnCount()))) : ''}
+              </div>
+            </div>
+            <div class="flex items-center gap-1.5 shrink-0">
+              ${getHiddenBannerAnnCount() > 0 ? `
+                <button type="button" onclick="restoreDismissedGlobalAnn()"
+                        class="theme-muted-btn px-2.5 py-2 rounded-xl border text-xs font-bold text-slate-700 dark:text-slate-200 active:scale-95 transition">${escapeHtml(t('ga_settings_reset_btn'))}</button>` : ''}
+              <button type="button" onclick="openGlobalAnnModal(null, 'global')"
+                      class="theme-muted-btn px-3 py-2 rounded-xl border text-xs font-bold accent-text active:scale-95 transition">${escapeHtml(t('ga_settings_view_btn'))}</button>
             </div>
           </div>
 
@@ -5871,6 +6677,7 @@
         const nextScrollEl = panel.querySelector('[data-scroll-area]');
         if (nextScrollEl) nextScrollEl.scrollTop = savedScrollTop;
       }
+      syncGlobalAnnTimer();
     }
 
     /**
@@ -5923,7 +6730,7 @@
 
       const isPtrAllowedNow = () => {
         if (ptr.refreshing || swipeState.dragging || swipeState.openKey) return false;
-        if (state.timetableModal.open || state.stopBoardModal.open) return false;
+        if (state.timetableModal.open || state.stopBoardModal.open || state.noticesModal.open || state.globalAnnModal.open) return false;
         const pwaModal = document.getElementById('pwa-modal');
         if (pwaModal && !pwaModal.classList.contains('hidden')) return false;
         if (state.activeRouteId) return !state.loadingRouteId;
@@ -5968,6 +6775,7 @@
             await fetchActiveStopLiveEta(true);
           } else if (state.activeTab === 'nearby') {
             checkForAppUpdate(false);
+            fetchGlobalAnnouncements(true);
             if (state.userLocation) await refreshNearbyStops(true);
             else locateUser(true);
           } else if (state.activeTab === 'saved') {
@@ -6040,13 +6848,18 @@
 
       state.dataInitPromise = bootstrapHkData();
       requestInitialGpsLocation();
+      fetchGlobalAnnouncements(false);
 
       checkForAppUpdate(false);
       document.addEventListener('visibilitychange', () => {
         if (!document.hidden) {
           checkForAppUpdate(false);
+          fetchGlobalAnnouncements(false);
+          syncGlobalAnnTimer();
           if (state.activeRouteId) fetchActiveStopLiveEta(true);
           else if (state.activeTab === 'saved') refreshSavedStopsLiveEtas(true);
+        } else {
+          stopGlobalAnnTimer();
         }
       });
       window.addEventListener('pageshow', (e) => { if (e.persisted) checkForAppUpdate(false); });
@@ -6067,7 +6880,9 @@
 
       document.addEventListener('keydown', (e) => {
         if (e.key !== 'Escape') return;
-        if (state.stopBoardModal.open) closeStopBoardModal();
+        if (state.globalAnnModal.open) closeGlobalAnnModal();
+        else if (state.noticesModal.open) closeRouteNoticesModal();
+        else if (state.stopBoardModal.open) closeStopBoardModal();
         else if (state.timetableModal.open) closeTimetableModal();
         else closePwaModal();
       });
